@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Muteki Hive · 协作解题台</title>
+<style>
+  :root {
+    --bg: #0d1014; --panel: #141a21; --panel-2: #1a222c; --line: #263241;
+    --text: #e6edf3; --muted: #8b9bb0; --accent: #4cc2ff; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .5px; white-space: nowrap; }
+  header h1 span { color: var(--accent); }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+  input[type=password], input[type=text] { background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 6px 10px; font: inherit; min-width: 220px; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.primary { background: #12364a; border-color: #1f5f7d; color: #bfe9ff; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 22px 60px; }
+  .status { color: var(--muted); font-size: 12px; }
+  .status.err { color: var(--bad); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; cursor: pointer; transition: border-color .15s, transform .15s; }
+  .card:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .card h3 { margin: 0 0 4px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .card .key { color: var(--muted); font: 11px var(--mono); word-break: break-all; }
+  .card .desc { color: var(--muted); font-size: 12px; margin: 8px 0 10px; max-height: 54px; overflow: hidden; white-space: pre-wrap; }
+  .card .meta { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+  .card .meta b { color: var(--text); font-weight: 600; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid; }
+  .badge.active { color: var(--accent); border-color: #1f5f7d; background: #102c3b; }
+  .badge.solved { color: var(--ok); border-color: #235b31; background: #12281a; }
+  .badge.finished { color: var(--muted); border-color: var(--line); background: var(--panel-2); }
+  .badge.cat { color: var(--purple); border-color: #4a3a6b; background: #221a33; }
+  .badge.hot { color: var(--warn); border-color: #5c4a1c; background: #2a2210; }
+  .empty { color: var(--muted); padding: 40px; text-align: center; border: 1px dashed var(--line); border-radius: 10px; }
+  .detail-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+  .detail-head h2 { margin: 0; font-size: 19px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .panel h4 { margin: 0 0 10px; font-size: 13px; color: var(--muted); font-weight: 600; letter-spacing: .4px; text-transform: uppercase; }
+  .kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; word-break: break-word; }
+  pre.desc { white-space: pre-wrap; margin: 0; font: 13px/1.6 var(--mono); color: #c9d6e2; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 860px) { .cols { grid-template-columns: 1fr; } }
+  .item { border-top: 1px solid var(--line); padding: 9px 0; }
+  .item:first-child { border-top: 0; padding-top: 0; }
+  .item .t { font-weight: 600; }
+  .item .b { color: #c9d6e2; white-space: pre-wrap; word-break: break-word; font-size: 13px; margin-top: 2px; }
+  .item .m { color: var(--muted); font-size: 11px; margin-top: 3px; font-family: var(--mono); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .events { max-height: 260px; overflow: auto; font: 12px/1.6 var(--mono); color: var(--muted); }
+  .events div { border-bottom: 1px dashed #1e2833; padding: 2px 0; }
+  .events b { color: var(--accent); font-weight: 500; }
+  .flag { color: var(--ok); font-family: var(--mono); }
+  .hidden { display: none !important; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Muteki <span>Hive</span></h1>
+  <span class="sub">多机多智能体协作解题台 · 只读观察视图</span>
+  <span class="spacer"></span>
+  <input id="token" type="password" placeholder="Hive 个人 Token (mh_…)" autocomplete="off">
+  <button id="connect" class="primary">连接</button>
+  <button id="refresh">刷新</button>
+  <span id="status" class="status">未连接</span>
+</header>
+<main>
+  <section id="list-view">
+    <div id="challenge-list" class="grid"></div>
+  </section>
+  <section id="detail-view" class="hidden">
+    <div class="detail-head">
+      <button id="back">← 返回题目列表</button>
+      <h2 id="d-name"></h2>
+      <span id="d-status" class="badge"></span>
+      <span id="d-cat" class="badge cat"></span>
+      <span class="spacer"></span>
+      <span id="d-live" class="status"></span>
+    </div>
+    <div class="panel">
+      <h4>题目</h4>
+      <dl class="kv" id="d-kv"></dl>
+      <pre class="desc" id="d-desc" style="margin-top:10px"></pre>
+    </div>
+    <div class="panel">
+      <h4>参与者</h4>
+      <div id="d-participants"></div>
+    </div>
+    <div class="cols">
+      <div class="panel">
+        <h4>已确认事实 <span id="d-fact-count" class="muted"></span></h4>
+        <div id="d-facts"></div>
+      </div>
+      <div class="panel">
+        <h4>已排除方向 <span id="d-dead-count" class="muted"></span></h4>
+        <div id="d-deads"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h4>意图与租约 <span id="d-intent-count" class="muted"></span></h4>
+      <div id="d-intents"></div>
+    </div>
+    <div class="panel">
+      <h4>实时事件（SSE）</h4>
+      <div id="d-events" class="events"><span class="muted">等待事件…</span></div>
+    </div>
+  </section>
+</main>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const state = { token: localStorage.getItem('hive_token') || '', challenges: [], current: null, es: null, timer: null, refreshTimer: null };
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmtTime = (ts) => { if (!ts) return '-'; const d = new Date(ts * 1000); return d.toLocaleString(); };
+  const ago = (ts) => { if (!ts) return '-'; const s = Math.max(0, Math.floor(Date.now() / 1000 - ts)); if (s < 60) return s + 's前'; if (s < 3600) return Math.floor(s / 60) + 'm前'; if (s < 86400) return Math.floor(s / 3600) + 'h前'; return Math.floor(s / 86400) + 'd前'; };
+
+  function setStatus(text, err) { const el = $('status'); el.textContent = text; el.className = 'status' + (err ? ' err' : ''); }
+
+  async function api(path) {
+    const res = await fetch(path, { headers: { 'Authorization': 'Bearer ' + state.token } });
+    const text = await res.text();
+    let body = {};
+    try { body = JSON.parse(text); } catch (e) { body = { error: { message: text } }; }
+    if (!res.ok) throw new Error((body.error && (body.error.message || body.error.code)) || ('HTTP ' + res.status));
+    return body;
+  }
+
+  async function loadChallenges() {
+    if (!state.token) { setStatus('请输入 Token', true); return; }
+    try {
+      const data = await api('/api/hive/v1/challenges?status=all');
+      state.challenges = data.challenges || [];
+      setStatus('已连接 · ' + state.challenges.length + ' 道题 · ' + new Date().toLocaleTimeString());
+      renderList();
+      if (state.current) loadDetail(state.current, true);
+    } catch (e) { setStatus('连接失败: ' + e.message, true); }
+  }
+
+  function renderList() {
+    const root = $('challenge-list');
+    if (!state.challenges.length) { root.innerHTML = '<div class="empty">还没有题目。让任意一个接入了 Hive MCP 的 agent 调用 <span class="mono">hive_publish_challenge</span> 发布第一道题。</div>'; return; }
+    root.innerHTML = state.challenges.map((c) => `
+      <div class="card" data-key="${esc(c.challenge_key)}">
+        <h3>${esc(c.name)} <span class="badge ${esc(c.status)}">${esc(c.status)}</span></h3>
+        <div class="key">${esc(c.challenge_key)} · ${esc(c.run_id)}</div>
+        <div class="desc">${esc(c.description)}</div>
+        <div class="meta">
+          <span>参与者 <b>${c.online_participants}/${c.participants}</b></span>
+          <span>事实 <b>${c.facts}</b></span>
+          <span>死路 <b>${c.dead_ends}</b></span>
+          <span>开放意图 <b>${c.open_intents}</b></span>
+          <span>${esc(ago(c.created_at))} 由 ${esc(c.created_by || '-')}</span>
+        </div>
+      </div>`).join('');
+    root.querySelectorAll('.card').forEach((el) => el.addEventListener('click', () => openDetail(el.dataset.key)));
+  }
+
+  function openDetail(key) {
+    state.current = key;
+    $('list-view').classList.add('hidden');
+    $('detail-view').classList.remove('hidden');
+    $('d-events').innerHTML = '<span class="muted">等待事件…</span>';
+    const c = state.challenges.find((x) => x.challenge_key === key);
+    if (c) { $('d-name').textContent = c.name; $('d-status').textContent = c.status; $('d-status').className = 'badge ' + c.status; $('d-cat').textContent = c.category || 'misc'; }
+    loadDetail(key, false);
+    subscribe(key);
+  }
+
+  function closeDetail() {
+    state.current = null;
+    if (state.es) { state.es.close(); state.es = null; }
+    $('detail-view').classList.add('hidden');
+    $('list-view').classList.remove('hidden');
+    loadChallenges();
+  }
+
+  function subscribe(key) {
+    if (state.es) state.es.close();
+    const c = state.challenges.find((x) => x.challenge_key === key);
+    if (!c) return;
+    const url = '/api/hive/v1/runs/' + encodeURIComponent(c.run_id) + '/events?token=' + encodeURIComponent(state.token);
+    try {
+      const es = new EventSource(url);
+      state.es = es;
+      es.onopen = () => { $('d-live').textContent = '实时连接中'; $('d-live').className = 'status'; };
+      es.onerror = () => { $('d-live').textContent = '实时连接断开（自动重连）'; $('d-live').className = 'status err'; };
+      ['fact','dead_end','flag','progress','participant_joined','participant_left','intent_claimed','intent_released','intent_expired','intent_renewed','artifact','need_input','challenge_published'].forEach((kind) => {
+        es.addEventListener(kind, (ev) => {
+          let payload = {}; try { payload = JSON.parse(ev.data); } catch (e) {}
+          pushEvent(payload);
+          clearTimeout(state.refreshTimer);
+          state.refreshTimer = setTimeout(() => loadDetail(key, true), 400);
+        });
+      });
+    } catch (e) { /* EventSource unsupported */ }
+  }
+
+  function pushEvent(ev) {
+    const root = $('d-events');
+    if (root.dataset.ready !== '1') { root.innerHTML = ''; root.dataset.ready = '1'; }
+    const d = ev.data || {};
+    let text = '';
+    switch (ev.kind) {
+      case 'fact': text = `事实 [${d.fact_id || ''}] ${d.title || ''} — ${d.agent_label || d.worker_id || ''}`; break;
+      case 'dead_end': text = `死路: ${d.reason || ''} — ${d.agent_label || d.worker_id || ''}`; break;
+      case 'flag': text = `FLAG ${d.flag || ''} — ${d.agent_label || d.worker_id || ''}${d.solved ? ' 🎉 解出!' : ''}`; break;
+      case 'progress': text = `进度 ${d.agent_label || d.worker_id || ''}: ${d.summary || ''}${d.next_step ? ' → ' + d.next_step : ''}`; break;
+      case 'participant_joined': text = `${d.agent_label || d.worker_id || ''} 加入 (${d.engine || ''})`; break;
+      case 'participant_left': text = `${d.worker_id || ''} 离开${d.handoff ? ': ' + d.handoff : ''}`; break;
+      case 'intent_claimed': text = `认领 ${d.intent_id || ''} 由 ${d.holder_label || d.holder || ''}`; break;
+      case 'intent_released': text = `释放 ${d.intent_id || ''}`; break;
+      case 'intent_expired': text = `租约过期 ${d.intent_id || ''} (原持有者 ${d.holder || ''})`; break;
+      case 'intent_renewed': text = `续租 ${d.intent_id || ''}`; break;
+      case 'artifact': text = `工件 ${d.artifact_id || ''} (${d.size || 0} bytes) ${d.note || ''}`; break;
+      case 'need_input': text = `请求支援 ${d.worker_id || ''}: ${d.need || ''}`; break;
+      default: text = `${ev.kind}: ${JSON.stringify(d)}`;
+    }
+    const line = document.createElement('div');
+    line.innerHTML = `<span class="muted">${new Date().toLocaleTimeString()}</span> <b>${esc(ev.kind)}</b> ${esc(text)}`;
+    root.prepend(line);
+    while (root.childElementCount > 120) root.removeChild(root.lastChild);
+  }
+
+  async function loadDetail(key, silent) {
+    const c = state.challenges.find((x) => x.challenge_key === key);
+    if (!c) return;
+    try {
+      const data = await api('/api/hive/v1/runs/' + encodeURIComponent(c.run_id) + '/summary');
+      renderDetail(data);
+    } catch (e) { if (!silent) setStatus('加载详情失败: ' + e.message, true); }
+  }
+
+  function renderDetail(data) {
+    const c = data.challenge || {}; const r = data.run || {};
+    $('d-name').textContent = c.name || '';
+    $('d-status').textContent = r.status || '';
+    $('d-status').className = 'badge ' + (r.status || '');
+    $('d-cat').textContent = c.category || 'misc';
+    $('d-kv').innerHTML = `
+      <dt>challenge_key</dt><dd class="mono">${esc(c.challenge_key)}</dd>
+      <dt>run_id</dt><dd class="mono">${esc(c.run_id)}</dd>
+      <dt>目标</dt><dd class="mono">${esc(c.target || '-')}</dd>
+      <dt>flag 格式</dt><dd class="mono">${esc(c.flag_format || '-')}</dd>
+      <dt>已找到 flag</dt><dd>${(r.flags || []).length ? r.flags.map((f) => `<span class="flag">${esc(f)}</span>`).join('<br>') : '<span class="muted">暂无</span>'}</dd>
+      <dt>发布</dt><dd>${esc(fmtTime(c.created_at))} · ${esc(c.created_by || '-')}</dd>`;
+    $('d-desc').textContent = c.description || '';
+
+    const ps = data.participants || [];
+    $('d-participants').innerHTML = ps.length ? `<table><thead><tr><th>状态</th><th>Agent</th><th>引擎</th><th>操作者</th><th>worker_id</th><th>最近进度</th><th>最近心跳</th></tr></thead><tbody>${ps.map((p) => `
+      <tr>
+        <td><span class="dot ${p.online ? 'on' : ''}"></span>${p.status === 'left' ? '已离开' : (p.online ? '在线' : '离线')}</td>
+        <td>${esc(p.agent_label)}</td><td>${esc(p.engine)}</td><td>${esc(p.human)}</td>
+        <td class="mono">${esc(p.worker_id)}</td>
+        <td>${p.progress && p.progress.summary ? esc(p.progress.summary) + (p.progress.next_step ? '<br><span class="muted">→ ' + esc(p.progress.next_step) + '</span>' : '') : (p.handoff ? '<span class="muted">交接: ' + esc(p.handoff) + '</span>' : '<span class="muted">-</span>')}</td>
+        <td class="muted">${esc(ago(p.last_seen))}</td>
+      </tr>`).join('')}</tbody></table>` : '<span class="muted">还没有附着子蜂加入。队友在 agent 里调用 hive_join 后会出现在这里。</span>';
+
+    const facts = data.facts || [];
+    $('d-fact-count').textContent = '(' + facts.length + ')';
+    $('d-facts').innerHTML = facts.length ? facts.slice().reverse().map((f) => `
+      <div class="item">
+        <div class="t">[${esc(f.id)}] ${esc(f.title)}</div>
+        <div class="b">${esc(f.content)}</div>
+        <div class="m">${esc(f.source)} · ${esc(ago(f.ts))}${f.intent_id ? ' · ' + esc(f.intent_id) : ''}${f.artifact_id ? ' · 证据 ' + esc(f.artifact_id) : ''}${f.status && f.status !== 'active' ? ' · ' + esc(f.status) : ''}</div>
+      </div>`).join('') : '<span class="muted">还没有事实。</span>';
+
+    const deads = data.dead_ends || [];
+    $('d-dead-count').textContent = '(' + deads.length + ')';
+    $('d-deads').innerHTML = deads.length ? deads.slice().reverse().map((d) => `
+      <div class="item">
+        <div class="t">${esc(d.reason)}</div>
+        <div class="b muted">${esc(d.tested_scope || '')}${d.observed_result ? ' → ' + esc(d.observed_result) : ''}</div>
+        <div class="m">${esc(d.actor)} · ${esc(ago(d.ts))}</div>
+      </div>`).join('') : '<span class="muted">还没有排除的方向。</span>';
+
+    const intents = data.intents || [];
+    $('d-intent-count').textContent = '(' + intents.length + ')';
+    $('d-intents').innerHTML = intents.length ? `<table><thead><tr><th>ID</th><th>方向</th><th>状态</th><th>持有者</th><th>coverage_key</th><th>租约剩余</th></tr></thead><tbody>${intents.map((i) => {
+      const left = i.lease_expires_at ? Math.max(0, Math.round(i.lease_expires_at - Date.now() / 1000)) : null;
+      return `<tr>
+        <td class="mono">${esc(i.intent_id)}</td>
+        <td>${esc(i.goal)}</td>
+        <td><span class="badge ${i.status === 'open' ? 'active' : (i.status === 'claimed' ? 'hot' : 'finished')}">${esc(i.status)}</span></td>
+        <td>${i.holder ? esc(i.holder_label || i.holder) + ' <span class="mono muted">' + esc(i.holder) + '</span>' : '<span class="muted">无人</span>'}</td>
+        <td class="mono">${esc(i.coverage_key || '-')}</td>
+        <td class="muted">${left == null ? '-' : (left > 0 ? Math.ceil(left / 60) + 'm' : '已过期')}</td>
+      </tr>`; }).join('')}</tbody></table>` : '<span class="muted">还没有意图。agent 用 hive_claim_intent 认领方向后会出现在这里。</span>';
+  }
+
+  $('connect').addEventListener('click', () => {
+    const t = $('token').value.trim();
+    if (!t) { setStatus('请输入 Token', true); return; }
+    state.token = t; localStorage.setItem('hive_token', t);
+    loadChallenges();
+  });
+  $('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('connect').click(); });
+  $('refresh').addEventListener('click', () => { state.current ? loadDetail(state.current, false) : loadChallenges(); });
+  $('back').addEventListener('click', closeDetail);
+
+  if (state.token) { $('token').value = state.token; loadChallenges(); }
+  state.timer = setInterval(() => { if (state.token && !document.hidden) { if (state.current) loadDetail(state.current, true); else loadChallenges(); } }, 8000);
+})();
+</script>
+</body>
+</html>

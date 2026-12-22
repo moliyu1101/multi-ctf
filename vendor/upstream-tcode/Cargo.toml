@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    "crates/agent",
+    "crates/core",
+    "crates/protocol",
+    "crates/term",
+]
+resolver = "3"
+
+# opt-level 3 stays the shipping default on every platform, including the
+# Android APK, although `s`/`z` produce a smaller library: `z` worsened tail
+# frame pacing on a phone and neither was measured on markdown, highlighting or
+# large conversation replay.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+# ndk-stack needs an unstripped library with line information for crash reports.
+[profile.android-release]
+inherits = "release"
+strip = false
+debug = 1
