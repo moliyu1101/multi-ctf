@@ -1,0 +1,84 @@
+name: hive-release
+
+# Builds the Muteki Hive platform (Linux amd64) on GitHub's runners and publishes
+# a rolling release so the server only has to download the compiled binary:
+#   https://github.com/moliyu1101/multi-ctf/releases/download/hive-latest/muteki-hive-linux-amd64.tar.gz
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "apps/frontend/**"
+      - "packages/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/hive-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hive-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: ""
+  CARGO_BUILD_JOBS: "4"
+  CARGO_TARGET_DIR: .cache/target
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        working-directory: apps/frontend
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .cache/target"
+
+      - name: Build muteki-server (release)
+        run: |
+          set -euo pipefail
+          cargo build --release -p muteki-server --locked
+          ls -lh .cache/target/release/muteki-server
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          rm -rf dist-pkg
+          mkdir -p dist-pkg/muteki-hive/bin dist-pkg/muteki-hive/tools
+          cp .cache/target/release/muteki-server dist-pkg/muteki-hive/bin/
+          cp -r apps/frontend/dist dist-pkg/muteki-hive/frontend
+          cp -r tools/hive-mcp dist-pkg/muteki-hive/tools/hive-mcp
+          cp HIVE.md README.md dist-pkg/muteki-hive/
+          tar -czf muteki-hive-linux-amd64.tar.gz -C dist-pkg muteki-hive
+          ls -lh muteki-hive-linux-amd64.tar.gz
+
+      - name: Publish rolling release (hive-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view hive-latest >/dev/null 2>&1 \
+            || gh release create hive-latest --title "Muteki Hive latest (linux-amd64)" \
+                 --notes "Automated build of Muteki Hive from main." --target "${GITHUB_SHA}"
+          gh release upload hive-latest muteki-hive-linux-amd64.tar.gz --clobber
+          echo "Asset: https://github.com/${GITHUB_REPOSITORY}/releases/download/hive-latest/muteki-hive-linux-amd64.tar.gz"
