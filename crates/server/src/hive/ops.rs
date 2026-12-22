@@ -336,6 +336,12 @@ fn resolve_fact_seq(graph: &SharedGraph, token: &str) -> Option<i64> {
     token.parse::<i64>().ok()
 }
 
+/// Lease documents live in `COLL_LEASES` keyed by `<run_id>:<intent_id>` so that
+/// `intent_1` in two different runs (or two challenges) never collide.
+fn lease_key(run_id: &str, intent_id: &str) -> String {
+    format!("{run_id}:{intent_id}")
+}
+
 fn active_lease_map(state: &AppState, run_id: &str) -> HashMap<String, Value> {
     let mut map = HashMap::new();
     for lease in state.store.list(COLL_LEASES).unwrap_or_default() {
@@ -398,7 +404,7 @@ fn sweep_leases_locked(state: &AppState, run_id: &str) -> Vec<Value> {
         {
             let _ = graph.release_intent_claim(&holder, &intent_id, "lease_expired");
         }
-        let _ = state.store.delete(COLL_LEASES, &intent_id);
+        let _ = state.store.delete(COLL_LEASES, &lease_key(run_id, &intent_id));
         state.hive.publish(
             run_id,
             "intent_expired",
@@ -1402,7 +1408,7 @@ pub fn claim_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Res
                     && row["status"] != "done"
             }) {
                 let existing_id = existing["intent_id"].as_str().unwrap_or("").to_owned();
-                if let Some(lease) = state.store.get(COLL_LEASES, &existing_id).ok().flatten()
+                if let Some(lease) = state.store.get(COLL_LEASES, &lease_key(&run_id, &existing_id)).ok().flatten()
                     && lease["holder"].as_str() != Some(worker_id.as_str())
                 {
                     return Ok(rejection(
@@ -1418,7 +1424,7 @@ pub fn claim_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Res
     };
 
     // Existing lease on this intent?
-    if let Some(lease) = state.store.get(COLL_LEASES, &intent_id).ok().flatten() {
+    if let Some(lease) = state.store.get(COLL_LEASES, &lease_key(&run_id, &intent_id)).ok().flatten() {
         let expires = lease["lease_expires_at"].as_f64().unwrap_or(0.0);
         if expires > now {
             if lease["holder"].as_str() == Some(worker_id.as_str()) {
@@ -1428,7 +1434,7 @@ pub fn claim_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Res
                 renewed["renewed_at"] = json!(now);
                 state
                     .store
-                    .put(COLL_LEASES, &intent_id, &renewed)
+                    .put(COLL_LEASES, &lease_key(&run_id, &intent_id), &renewed)
                     .map_err(|e| HiveError::internal(e.to_string()))?;
                 let _ = graph.claim_intent(&worker_id, &intent_id, lease_s);
                 state.hive.publish(
@@ -1517,7 +1523,7 @@ pub fn claim_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Res
         });
         state
             .store
-            .put(COLL_LEASES, &intent_id, &lease_doc)
+            .put(COLL_LEASES, &lease_key(&run_id, &intent_id), &lease_doc)
             .map_err(|e| HiveError::internal(e.to_string()))?;
         publish_intent_event(state, &run_id, "intent_claimed", &lease_doc);
         return Ok(lease_receipt(
@@ -1586,7 +1592,7 @@ pub fn claim_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Res
     });
     state
         .store
-        .put(COLL_LEASES, &intent_id, &lease_doc)
+        .put(COLL_LEASES, &lease_key(&run_id, &intent_id), &lease_doc)
         .map_err(|e| HiveError::internal(e.to_string()))?;
     publish_intent_event(state, &run_id, "intent_claimed", &lease_doc);
     Ok(lease_receipt(&intent_id, &coverage_key, &worker_id, now + lease_s, &goal))
@@ -1629,7 +1635,7 @@ pub fn release_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> R
     let reason = arg_str(args, "reason").unwrap_or("released").to_owned();
 
     let _guard = state.hive.lock_leases();
-    let Some(lease) = state.store.get(COLL_LEASES, &intent_id).ok().flatten() else {
+    let Some(lease) = state.store.get(COLL_LEASES, &lease_key(&run_id, &intent_id)).ok().flatten() else {
         return Ok(json!({"ok": true, "intent_id": intent_id, "released": false, "message": "no active lease held for this intent"}));
     };
     if lease["holder"].as_str() != Some(worker_id.as_str()) && !auth.has("admin") {
@@ -1641,10 +1647,11 @@ pub fn release_intent(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> R
             "message": format!("{intent_id} 由 {} 持有，不能由你释放", lease["holder"].as_str().unwrap_or("?")),
         }));
     }
+    let holder = lease["holder"].as_str().unwrap_or("").to_owned();
     if let Ok(graph) = SharedGraph::open(state, &run_id) {
-        let _ = graph.release_intent_claim(&worker_id, &intent_id, &reason);
+        let _ = graph.release_intent_claim(&holder, &intent_id, &reason);
     }
-    let _ = state.store.delete(COLL_LEASES, &intent_id);
+    let _ = state.store.delete(COLL_LEASES, &lease_key(&run_id, &intent_id));
     let mut event_lease = lease.clone();
     event_lease["reason"] = json!(reason);
     publish_intent_event(state, &run_id, "intent_released", &event_lease);
@@ -1831,7 +1838,7 @@ pub fn mark_deadend(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Res
     let coverage_key = arg_str(args, "coverage_key").map(str::to_owned).or_else(|| {
         state
             .store
-            .get(COLL_LEASES, intent.as_deref().unwrap_or(""))
+            .get(COLL_LEASES, &lease_key(&run_id, intent.as_deref().unwrap_or("")))
             .ok()
             .flatten()
             .and_then(|lease| lease["coverage_key"].as_str().map(str::to_owned))
@@ -2177,7 +2184,7 @@ pub fn leave(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Result<Val
                 if let Ok(graph) = SharedGraph::open(state, &run_id) {
                     let _ = graph.release_intent_claim(&worker_id, &intent_id, "worker_left");
                 }
-                let _ = state.store.delete(COLL_LEASES, &intent_id);
+                let _ = state.store.delete(COLL_LEASES, &lease_key(&run_id, &intent_id));
                 state.hive.publish(
                     &run_id,
                     "intent_released",

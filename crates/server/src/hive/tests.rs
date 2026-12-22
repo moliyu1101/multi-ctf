@@ -177,7 +177,8 @@ fn lease_expiry_and_release_allow_reclaim() {
     let (_dir, state) = test_state();
     let (mut auth_a, token_a) = issue_auth(&state, "alice", &[]);
     let (mut auth_b, token_b) = issue_auth(&state, "bob", &[]);
-    publish(&state, &auth_a, "manual:lease");
+    let published = publish(&state, &auth_a, "manual:lease");
+    let lease_run = published["run_id"].as_str().unwrap().to_owned();
     ops::join(&state, &auth_a, &json!({"challenge_key": "manual:lease"})).unwrap();
     ops::join(&state, &auth_b, &json!({"challenge_key": "manual:lease"})).unwrap();
     rebind(&state, &mut auth_a, &token_a);
@@ -185,9 +186,10 @@ fn lease_expiry_and_release_allow_reclaim() {
     let claim = ops::claim_intent(&state, &auth_a, &json!({"new_direction": "fmt string in name", "coverage_key": "pwn:fmt:name"})).unwrap();
     assert_eq!(claim["won"], true);
     // Expire A's lease behind the scenes; B's claim sweeps it and wins.
-    let mut lease = state.store.get(COLL_LEASES, "intent_1").unwrap().unwrap();
+    let key = format!("{lease_run}:intent_1");
+    let mut lease = state.store.get(COLL_LEASES, &key).unwrap().unwrap();
     lease["lease_expires_at"] = json!(now_secs() - 10.0);
-    state.store.put(COLL_LEASES, "intent_1", &lease).unwrap();
+    state.store.put(COLL_LEASES, &key, &lease).unwrap();
     let reclaim = ops::claim_intent(&state, &auth_b, &json!({"intent_id": "intent_1"})).unwrap();
     assert_eq!(reclaim["won"], true);
     assert_eq!(reclaim["holder"], auth_b.worker_id.clone().unwrap());
@@ -196,6 +198,33 @@ fn lease_expiry_and_release_allow_reclaim() {
     assert_eq!(released["released"], true);
     let reclaim_a = ops::claim_intent(&state, &auth_a, &json!({"intent_id": "intent_1"})).unwrap();
     assert_eq!(reclaim_a["won"], true);
+}
+
+#[test]
+fn leases_are_scoped_per_run() {
+    let (_dir, state) = test_state();
+    let (mut auth_a, token_a) = issue_auth(&state, "alice", &[]);
+    let (mut auth_b, token_b) = issue_auth(&state, "bob", &[]);
+    let p1 = publish(&state, &auth_a, "manual:run1");
+    ops::join(&state, &auth_a, &json!({"challenge_key": "manual:run1"})).unwrap();
+    rebind(&state, &mut auth_a, &token_a);
+    let c1 = ops::claim_intent(&state, &auth_a, &json!({"new_direction": "SQLi", "coverage_key": "web:sqli"})).unwrap();
+    assert_eq!(c1["won"], true);
+    assert_eq!(c1["intent_id"], "intent_1");
+
+    // A second, independent challenge reuses intent_1 without colliding with run 1's lease.
+    let p2 = publish(&state, &auth_b, "manual:run2");
+    assert_ne!(p1["run_id"], p2["run_id"]);
+    ops::join(&state, &auth_b, &json!({"challenge_key": "manual:run2"})).unwrap();
+    rebind(&state, &mut auth_b, &token_b);
+    let c2 = ops::claim_intent(&state, &auth_b, &json!({"new_direction": "SQLi", "coverage_key": "web:sqli"})).unwrap();
+    assert_eq!(c2["won"], true, "{c2}");
+    assert_eq!(c2["intent_id"], "intent_1");
+
+    // Run 1's lease is untouched and still held by alice.
+    let listed = ops::list_intents(&state, &auth_a, &json!({})).unwrap();
+    assert_eq!(listed["intents"][0]["holder"], auth_a.worker_id.clone().unwrap());
+    assert_eq!(listed["intents"][0]["leased"], true);
 }
 
 #[test]
