@@ -1,0 +1,22 @@
+[Unit]
+Description=Muteki Hive v2.0 Collaborative CTF Platform
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/muteki-hive
+# Create /opt/muteki-hive/.env (chmod 600) with:
+#   MUTEKI_WEB_PASSWORD=replace-with-strong-password
+#   MUTEKI_HIVE_OFFLINE_SECS=300
+# Optional LLM planner for hive_orchestrate:
+#   MUTEKI_HIVE_PLANNER_URL=https://api.deepseek.com/v1
+#   MUTEKI_HIVE_PLANNER_MODEL=deepseek-chat
+#   MUTEKI_HIVE_PLANNER_KEY=sk-...
+EnvironmentFile=/opt/muteki-hive/.env
+ExecStart=/opt/muteki-hive/bin/muteki-server web --ui-host 0.0.0.0 --ui-port 3101 --web-dir /opt/muteki-hive/frontend --state-dir /opt/muteki-hive/state
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

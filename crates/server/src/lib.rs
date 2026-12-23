@@ -285,8 +285,11 @@ pub fn app_with_web(
     api_port: u16,
 ) -> Router {
     state.access.get_or_init(|| access.clone());
-    // Muteki Hive: make sure an admin token exists before the first remote teammate connects.
+    // Muteki Hive: make sure an admin token exists and start the offline/lease watchdog.
     hive::tokens::ensure_bootstrap(&state);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        hive::spawn_watchdog(state.clone(), handle);
+    }
     let web_config = Arc::new(web_config);
     let proxy_state = Arc::new(workspace_browser_proxy::ProxyState::new(
         api_port,

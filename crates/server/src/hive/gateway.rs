@@ -1,15 +1,16 @@
-//! Hive Gateway REST API + SSE under `/api/hive/v1/...`.
+//! Hive Gateway REST API + SSE + binary attachments under `/api/hive/v1/...`.
 //!
 //! These routes carry their own Bearer authentication (`hive_tokens`) and bypass the
 //! Web session gate, so remote teammates (and `blackboard.py` in remote mode) can reach
-//! the Hive over plain HTTP/HTTPS without a VPN.
+//! the Hive over HTTPS without a VPN.
 
 use super::*;
 use crate::AppState;
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -45,6 +46,7 @@ pub async fn health() -> Json<Value> {
         "name": "muteki-hive",
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
+        "offline_secs": offline_secs(),
     }))
 }
 
@@ -63,7 +65,9 @@ pub async fn list_tokens(
     let auth = authenticate_headers(&state, &headers)?;
     auth.require("admin")?;
     let tokens = tokens::list(&state)?;
-    Ok(Json(json!({"ok": true, "tokens": tokens, "count": tokens.len()})))
+    Ok(Json(
+        json!({"ok": true, "tokens": tokens, "count": tokens.len()}),
+    ))
 }
 
 pub async fn issue_token(
@@ -77,7 +81,13 @@ pub async fn issue_token(
     let label = ops::arg_string(&body, "label");
     let perms: Vec<String> = body["perms"]
         .as_array()
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     let expires_at = ops::arg_f64(&body, "expires_days")
         .filter(|days| *days > 0.0)
@@ -103,7 +113,7 @@ pub async fn revoke_token(
 }
 
 // ---------------------------------------------------------------------------
-// Challenges
+// Challenges / updates / attachments
 // ---------------------------------------------------------------------------
 
 pub async fn list_challenges(
@@ -133,6 +143,101 @@ pub async fn get_challenge(
     let auth = authenticate_headers(&state, &headers)?;
     Ok(Json(ops::get_challenge_detail(&state, &auth, &key)?))
 }
+
+pub async fn update_challenge(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    if body.is_object() {
+        body["challenge_key"] = json!(key);
+    } else {
+        body = json!({"challenge_key": key});
+    }
+    Ok(Json(ops::update_challenge(&state, &auth, &body)?))
+}
+
+pub async fn list_attachments(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::list_attachments(
+        &state,
+        &auth,
+        &json!({"challenge_key": key}),
+    )?))
+}
+
+pub async fn upload_attachment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Query(query): Query<QueryMap>,
+    bytes: Bytes,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    let filename = query
+        .get("filename")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-filename")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("attachment.bin");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    Ok(Json(ops::save_attachment(
+        &state,
+        &auth,
+        &key,
+        filename,
+        content_type,
+        &bytes,
+    )?))
+}
+
+pub async fn download_attachment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((key, att_id)): Path<(String, String)>,
+    Query(query): Query<QueryMap>,
+) -> Result<Response, HiveError> {
+    let auth = if let Some(token) = query.get("token").filter(|t| !t.is_empty()) {
+        tokens::authenticate(&state, token)
+            .ok_or_else(|| HiveError::unauthorized("invalid Hive token"))?
+    } else {
+        authenticate_headers(&state, &headers)?
+    };
+    let (filename, content_type, bytes) =
+        ops::load_attachment_bytes(&state, &auth, &key, &att_id)?;
+    let mut response = (StatusCode::OK, bytes).into_response();
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, cd);
+    }
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Runs, flag verdict, orchestration & scheduler controls
+// ---------------------------------------------------------------------------
 
 pub async fn run_summary(
     State(state): State<Arc<AppState>>,
@@ -164,8 +269,70 @@ pub async fn run_context(
     Ok(Json(json!({"ok": true, "run_id": run, "text": text})))
 }
 
+pub async fn flag_verdict(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::flag_verdict(&state, &auth, &body, Some(&run))?))
+}
+
+pub async fn orchestrate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(
+        orchestrator::orchestrate_run(state, auth, run, body).await?,
+    ))
+}
+
+pub async fn propose_intent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::propose_intent_admin(&state, &auth, &run, &body)?))
+}
+
+pub async fn reclaim_intent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((run, intent_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    let reason = body
+        .as_ref()
+        .and_then(|Json(v)| ops::arg_str(v, "reason"))
+        .unwrap_or("operator_reclaim");
+    Ok(Json(orchestrator::force_reclaim_intent(
+        &state,
+        &auth,
+        &run,
+        &intent_id,
+        reason,
+    )?))
+}
+
+pub async fn scheduler_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run): Path<String>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    auth.require("read")?;
+    Ok(Json(orchestrator::scheduler_state(&state, &run)?))
+}
+
 // ---------------------------------------------------------------------------
-// SSE: fact / dead-end / flag / progress / participant events
+// SSE: live events for console & remote watchers
 // ---------------------------------------------------------------------------
 
 pub async fn run_events(
@@ -175,13 +342,16 @@ pub async fn run_events(
     Query(query): Query<QueryMap>,
 ) -> Result<Response, HiveError> {
     let auth = if let Some(token) = query.get("token").filter(|t| !t.is_empty()) {
-        tokens::authenticate(&state, token).ok_or_else(|| HiveError::unauthorized("invalid Hive token"))?
+        tokens::authenticate(&state, token)
+            .ok_or_else(|| HiveError::unauthorized("invalid Hive token"))?
     } else {
         authenticate_headers(&state, &headers)?
     };
     auth.require("read")?;
     if state.store.get(COLL_RUN_INDEX, &run).ok().flatten().is_none() {
-        return Err(HiveError::not_found(format!("run '{run}' is not a Hive challenge run")));
+        return Err(HiveError::not_found(format!(
+            "run '{run}' is not a Hive challenge run"
+        )));
     }
     let after = query
         .get("after")
@@ -193,7 +363,6 @@ pub async fn run_events(
                 .and_then(|v| v.trim().parse::<u64>().ok())
         })
         .unwrap_or(0);
-    // Subscribe before replay so nothing is lost between snapshot and live stream.
     let receiver = state.hive.subscribe();
     let replay = state.hive.replay(&run, after);
     let pending: VecDeque<Value> = replay.into_iter().collect();
@@ -277,10 +446,11 @@ pub async fn read_artifact(
         .map_err(|e| HiveError::internal(e.to_string()))?
         && meta["run_id"].as_str() != Some(run.as_str())
     {
-        return Err(HiveError::not_found(format!("artifact '{id}' not found in run {run}")));
+        return Err(HiveError::not_found(format!(
+            "artifact '{id}' not found in run {run}"
+        )));
     }
-    let args = args_from_query(&query);
-    let mut args = args;
+    let mut args = args_from_query(&query);
     args["id"] = json!(id);
     Ok(Json(ops::read_artifact(&state, &auth, &args)?))
 }
@@ -327,7 +497,6 @@ pub fn apply_ingress(
             "error": "operation is required",
         }));
     }
-    // The caller must own the worker (personal token bound by hive_join) or be an admin.
     let participant = state
         .store
         .get(COLL_PARTICIPANTS, worker_id)
@@ -348,14 +517,14 @@ pub fn apply_ingress(
             "error": format!("worker '{worker_id}' belongs to another run"),
         }));
     }
-    if !auth.has("admin") && auth.worker_id.as_deref() != Some(worker_id) {
+    let owns = participant["human"].as_str() == Some(auth.owner.as_str());
+    if !auth.has("admin") && auth.worker_id.as_deref() != Some(worker_id) && !owns {
         return Err(HiveError::forbidden(format!(
             "token '{}' is not bound to worker '{worker_id}': call hive_join with this token first",
             auth.owner
         )));
     }
 
-    // request_id idempotency: replay the stored receipt for retries.
     let receipt_key = format!("{run_id}:{worker_id}:{request_id}");
     if let Ok(Some(previous)) = state.store.get(COLL_INGRESS_RECEIPTS, &receipt_key) {
         return Ok(previous);
@@ -397,14 +566,13 @@ pub fn apply_ingress(
             let args = json!({"intent_id": body["intent_id"], "reason": body["reason"]});
             ops::release_intent(state, &synthetic, &args)
         }
-        "context" => {
-            let args = json!({});
-            ops::context(state, &synthetic, &args).map(|value| {
-                json!({"ok": true, "content": value["text"].as_str().unwrap_or("")})
-            })
-        }
+        "context" => ops::context(state, &synthetic, &json!({}))
+            .map(|value| json!({"ok": true, "content": value["text"].as_str().unwrap_or("")})),
         "board_query" => {
-            let payload = body.get("payload").filter(|v| v.is_object()).unwrap_or(body);
+            let payload = body
+                .get("payload")
+                .filter(|v| v.is_object())
+                .unwrap_or(body);
             let args = json!({
                 "id": payload.get("id").cloned().unwrap_or(Value::Null),
                 "type": payload.get("type").cloned().unwrap_or(Value::Null),
@@ -412,16 +580,11 @@ pub fn apply_ingress(
                 "cursor": payload.get("cursor").cloned().unwrap_or(Value::Null),
                 "limit": payload.get("limit").cloned().unwrap_or(Value::Null),
             });
-            ops::query(state, &synthetic, &args).map(|value| {
-                json!({"ok": true, "content": value.to_string()})
-            })
+            ops::query(state, &synthetic, &args)
+                .map(|value| json!({"ok": true, "content": value.to_string()}))
         }
-        "read_artifact" => {
-            let args = json!({"id": body["artifact_id"]});
-            ops::read_artifact(state, &synthetic, &args).map(|value| {
-                json!({"ok": true, "content": value["content"].as_str().unwrap_or("")})
-            })
-        }
+        "read_artifact" => ops::read_artifact(state, &synthetic, &json!({"id": body["artifact_id"]}))
+            .map(|value| json!({"ok": true, "content": value["content"].as_str().unwrap_or("")})),
         "commit_step" => Ok(json!({
             "ok": true,
             "message": "STEP_COMMITTED（Hive 附着 worker 的事实/死路在提交时即已发布）",
@@ -433,14 +596,14 @@ pub fn apply_ingress(
                 ops::arg_string(body, "note"),
                 ops::arg_string(body, "entry_command")
             );
-            let args = json!({"path": path, "note": note.trim()});
-            ops::upload_artifact(state, &synthetic, &args).map(|value| {
-                json!({
-                    "ok": true,
-                    "message": format!("SAVED {}", value["artifact_id"].as_str().unwrap_or("")),
-                    "artifact_id": value["artifact_id"],
+            ops::upload_artifact(state, &synthetic, &json!({"path": path, "note": note.trim()}))
+                .map(|value| {
+                    json!({
+                        "ok": true,
+                        "message": format!("SAVED {}", value["artifact_id"].as_str().unwrap_or("")),
+                        "artifact_id": value["artifact_id"],
+                    })
                 })
-            })
         }
         "need_input" => {
             let need = ops::arg_string(body, "need");

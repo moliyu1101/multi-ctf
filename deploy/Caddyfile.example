@@ -1,0 +1,30 @@
+# Muteki Hive v2.0 Caddyfile template
+# Replace hive.example.com with your domain (or hive.<VPS-IP>.sslip.io if you have no domain).
+# Remember to lock port 3101 via UFW: `sudo ufw deny 3101/tcp`
+
+hive.example.com {
+    # SSE stream: disable response buffering and skip access logs so `?token=` is never written to disk.
+    handle /api/hive/v1/runs/*/events {
+        log_skip
+        reverse_proxy 127.0.0.1:3101 {
+            flush_interval -1
+            # If muteki-server binds --ui-host 127.0.0.1 instead of 0.0.0.0, uncomment:
+            # header_up Host 127.0.0.1:3101
+        }
+    }
+
+    # Attachment downloads may also carry ?token= for browser downloads.
+    handle /api/hive/v1/challenges/*/attachments/* {
+        log_skip
+        reverse_proxy 127.0.0.1:3101 {
+            # header_up Host 127.0.0.1:3101
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:3101 {
+            # If muteki-server binds --ui-host 127.0.0.1 instead of 0.0.0.0, uncomment:
+            # header_up Host 127.0.0.1:3101
+        }
+    }
+}

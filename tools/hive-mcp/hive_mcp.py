@@ -26,11 +26,23 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
 DEFAULT_TIMEOUT = 120.0
 PROTOCOL_VERSION = "2024-11-05"
+RETRYABLE_STATUSES = {502, 503, 504}
+SAFE_RETRY_METHODS = {"initialize", "ping", "tools/list", "resources/list", "prompts/list"}
+SAFE_RETRY_TOOLS = {
+    "hive_list_challenges",
+    "hive_context",
+    "hive_query",
+    "hive_list_intents",
+    "hive_list_attachments",
+    "hive_read_artifact",
+    "hive_whoami",
+}
 
 # Session id returned by the Hive on initialize (Mcp-Session-Id header).
 _SESSION_ID = None
@@ -178,12 +190,26 @@ def _parse_sse(text: str) -> list:
     return messages
 
 
+def _is_retryable_message(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    method = payload.get("method")
+    if method in SAFE_RETRY_METHODS:
+        return True
+    if method == "tools/call":
+        params = payload.get("params") or {}
+        if isinstance(params, dict) and params.get("name") in SAFE_RETRY_TOOLS:
+            return True
+    return False
+
+
 def _http_post(payload, token: str):
     """POST one JSON-RPC message to {base}/mcp.
 
     Returns (messages, status): a list of decoded JSON-RPC response messages
     (empty for HTTP 202 with no body). Raises _HiveError on transport, HTTP,
     or decode failures. Updates the module-level MCP session id when present.
+    Safe read/handshake requests retry transient 502/503/504/network errors.
     """
     global _SESSION_ID
     base = _hive_url()
@@ -191,37 +217,52 @@ def _http_post(payload, token: str):
         raise _HiveError("HIVE_URL is not configured")
     endpoint = base + "/mcp"
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    headers = {
-        "Authorization": "Bearer " + token,
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    if _SESSION_ID:
-        headers["Mcp-Session-Id"] = _SESSION_ID
-    request = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=_timeout()) as response:
-            status = response.status
-            content_type = response.headers.get("Content-Type", "") or ""
-            session_id = response.headers.get("Mcp-Session-Id")
-            if session_id:
-                _SESSION_ID = session_id.strip()
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        snippet = ""
+    max_attempts = 3 if _is_retryable_message(payload) else 1
+    raw = b""
+    status = 0
+    content_type = ""
+    for attempt in range(max_attempts):
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if _SESSION_ID:
+            headers["Mcp-Session-Id"] = _SESSION_ID
+        request = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
         try:
-            snippet = exc.read().decode("utf-8", "replace")
-        except Exception:
+            with urllib.request.urlopen(request, timeout=_timeout()) as response:
+                status = response.status
+                content_type = response.headers.get("Content-Type", "") or ""
+                session_id = response.headers.get("Mcp-Session-Id")
+                if session_id:
+                    _SESSION_ID = session_id.strip()
+                raw = response.read()
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRYABLE_STATUSES and attempt + 1 < max_attempts:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
             snippet = ""
-        snippet = " ".join(snippet.split())[:300]
-        message = "Hive HTTP %s" % exc.code
-        if snippet:
-            message += ": " + snippet
-        raise _HiveError(message)
-    except urllib.error.URLError as exc:
-        raise _HiveError("Hive connection failed: %s" % (exc.reason,))
-    except OSError as exc:
-        raise _HiveError("Hive connection failed: %s" % (exc,))
+            try:
+                snippet = exc.read().decode("utf-8", "replace")
+            except Exception:
+                snippet = ""
+            snippet = " ".join(snippet.split())[:300]
+            message = "Hive HTTP %s" % exc.code
+            if snippet:
+                message += ": " + snippet
+            raise _HiveError(message)
+        except urllib.error.URLError as exc:
+            if attempt + 1 < max_attempts:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise _HiveError("Hive connection failed: %s" % (exc.reason,))
+        except OSError as exc:
+            if attempt + 1 < max_attempts:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise _HiveError("Hive connection failed: %s" % (exc,))
     text = raw.decode("utf-8", "replace")
     _debug("POST %s -> HTTP %s %s (%d bytes)" % (endpoint, status, content_type, len(raw)))
     if not text.strip():

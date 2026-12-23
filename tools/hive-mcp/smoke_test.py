@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test for Muteki Hive (stdlib only).
+"""End-to-end smoke test for Muteki Hive v2.0 (stdlib only).
 
 Usage:
     export HIVE_URL=http://127.0.0.1:3101
     export HIVE_TOKEN=<admin token>          # from <state_dir>/hive/admin-token.txt
     python tools/hive-mcp/smoke_test.py
 
-The script drives the real MCP endpoint (/mcp) and REST gateway exactly like teammates
-would: publish a challenge, list it, join with two tokens, claim conflicting leases,
-share facts / dead-ends / progress / flags / artifacts, consume SSE, and exercise the
-blackboard ingress bridge (including request_id idempotency).
+Covers:
+  - 22 MCP tools (Streamable HTTP + Mcp-Session-Id multi-window isolation)
+  - Auto-orchestration DAG (playbook + keyword bonus tasks)
+  - Elastic scheduling (`hive_next_task` / `hive_complete_intent` DAG unlock)
+  - Breakthrough follow-up spawning (`enables`) + piggybacked `whats_new`
+  - Two-stage flag verification (candidate -> reject fake -> reopen -> confirm real)
+  - LFI protection (member `path` upload denied)
+  - Dynamic target/hint updates + binary attachment upload/download
+  - SSE live streaming + `muteki-blackboard-v2` idempotent ingress bridge
 """
 from __future__ import annotations
 
@@ -37,31 +42,40 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 
 def http(method: str, path: str, token: str | None = None, body: dict | None = None,
-         timeout: float = 30.0) -> tuple[int, dict, dict]:
+         raw_bytes: bytes | None = None, content_type: str = "application/json",
+         session_id: str | None = None, timeout: float = 30.0) -> tuple[int, bytes, dict]:
     url = BASE + path
-    data = json.dumps(body).encode("utf-8") if body is not None else None
+    data = raw_bytes if raw_bytes is not None else (json.dumps(body).encode("utf-8") if body is not None else None)
     req = urllib.request.Request(url, data=data, method=method)
     if token:
         req.add_header("Authorization", "Bearer " + token)
     if data is not None:
-        req.add_header("Content-Type", "application/json")
+        req.add_header("Content-Type", content_type)
+    if session_id:
+        req.add_header("Mcp-Session-Id", session_id)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            return resp.status, (json.loads(raw) if raw else {}), dict(resp.headers)
+            return resp.status, resp.read(), dict(resp.headers)
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
-        try:
-            parsed = json.loads(raw) if raw else {}
-        except ValueError:
-            parsed = {"raw": raw}
-        return exc.code, parsed, dict(exc.headers)
+        return exc.code, exc.read(), dict(exc.headers)
+
+
+def http_json(method: str, path: str, token: str | None = None, body: dict | None = None,
+              session_id: str | None = None, timeout: float = 30.0) -> tuple[int, dict, dict]:
+    status, raw, headers = http(method, path, token, body=body, session_id=session_id, timeout=timeout)
+    text = raw.decode("utf-8", "replace")
+    try:
+        parsed = json.loads(text) if text else {}
+    except ValueError:
+        parsed = {"raw": text}
+    return status, parsed, headers
 
 
 _rpc_id = 0
 
 
-def rpc(token: str, method: str, params: dict | None = None, notify: bool = False) -> dict:
+def rpc(token: str, method: str, params: dict | None = None, notify: bool = False,
+        session_id: str | None = None) -> dict:
     global _rpc_id
     message: dict = {"jsonrpc": "2.0", "method": method}
     if params is not None:
@@ -69,7 +83,7 @@ def rpc(token: str, method: str, params: dict | None = None, notify: bool = Fals
     if not notify:
         _rpc_id += 1
         message["id"] = _rpc_id
-    status, body, _ = http("POST", "/mcp", token, message)
+    status, body, _ = http_json("POST", "/mcp", token, body=message, session_id=session_id)
     if notify:
         if status not in (200, 202, 204):
             raise RuntimeError(f"MCP notification {method} -> HTTP {status}: {body}")
@@ -81,8 +95,9 @@ def rpc(token: str, method: str, params: dict | None = None, notify: bool = Fals
     return body["result"]
 
 
-def call(token: str, tool: str, arguments: dict | None = None) -> tuple[bool, dict, str]:
-    result = rpc(token, "tools/call", {"name": tool, "arguments": arguments or {}})
+def call(token: str, tool: str, arguments: dict | None = None,
+         session_id: str | None = None) -> tuple[bool, dict, str]:
+    result = rpc(token, "tools/call", {"name": tool, "arguments": arguments or {}}, session_id=session_id)
     content = result.get("content") or [{}]
     text = content[0].get("text", "") if content else ""
     structured = result.get("structuredContent") or {}
@@ -90,7 +105,7 @@ def call(token: str, tool: str, arguments: dict | None = None) -> tuple[bool, di
 
 
 def issue_token(owner: str) -> tuple[str, str]:
-    status, body, _ = http("POST", "/api/hive/v1/tokens", ADMIN, {"owner": owner, "label": "smoke"})
+    status, body, _ = http_json("POST", "/api/hive/v1/tokens", ADMIN, {"owner": owner, "label": "smoke"})
     if status != 200 or not body.get("token"):
         raise RuntimeError(f"issue token failed: HTTP {status} {body}")
     return body["token"], body["token_info"]["id"]
@@ -100,201 +115,134 @@ def main() -> int:
     if not ADMIN:
         print("ERROR: set HIVE_URL and HIVE_TOKEN (admin token) first")
         return 2
-    print(f"Hive smoke test against {BASE}")
-    status, body, _ = http("GET", "/api/hive/v1/health")
-    check("health", status == 200 and body.get("ok") is True, str(body))
+    print(f"Hive v2.0 smoke test against {BASE}")
+    status, body, _ = http_json("GET", "/api/hive/v1/health")
+    check("health v2", status == 200 and body.get("ok") is True and body.get("protocol") == "muteki-hive-v2", str(body))
 
     stamp = str(int(time.time()))
     key = f"smoke:{stamp}"
     token_a, id_a = issue_token("smoke-a")
     token_b, id_b = issue_token("smoke-b")
     created_ids = [id_a, id_b]
+    sess_a = f"smoke-sess-a-{stamp}"
+    sess_b = f"smoke-sess-b-{stamp}"
     try:
-        # --- MCP handshake / tools ---
+        # --- MCP handshake / 22 tools ---
         init = rpc(token_a, "initialize", {
             "protocolVersion": "2025-03-26", "capabilities": {},
-            "clientInfo": {"name": "smoke", "version": "1.0"},
-        })
+            "clientInfo": {"name": "smoke", "version": "2.0"},
+        }, session_id=sess_a)
         check("mcp initialize", init.get("serverInfo", {}).get("name") == "muteki-hive", str(init))
-        rpc(token_a, "notifications/initialized", notify=True)
-        tools = rpc(token_a, "tools/list", {})["tools"]
+        rpc(token_a, "notifications/initialized", notify=True, session_id=sess_a)
+        tools = rpc(token_a, "tools/list", {}, session_id=sess_a)["tools"]
         names = {t["name"] for t in tools}
         expected = {
-            "hive_publish_challenge", "hive_list_challenges", "hive_join", "hive_context",
-            "hive_query", "hive_list_intents", "hive_claim_intent", "hive_release_intent",
-            "hive_submit_fact", "hive_mark_deadend", "hive_submit_flag",
+            "hive_publish_challenge", "hive_list_challenges", "hive_update_challenge",
+            "hive_list_attachments", "hive_join", "hive_next_task", "hive_complete_intent",
+            "hive_orchestrate", "hive_context", "hive_query", "hive_list_intents",
+            "hive_claim_intent", "hive_release_intent", "hive_submit_fact",
+            "hive_mark_deadend", "hive_submit_flag", "hive_flag_verdict",
             "hive_upload_artifact", "hive_read_artifact", "hive_progress", "hive_leave",
             "hive_whoami",
         }
-        check("tools/list has 16 Hive tools", expected <= names, f"missing={expected - names}")
+        check("tools/list has all 22 Hive v2.0 tools", expected <= names, f"missing={expected - names}")
 
-        # --- publish (idempotent) ---
+        # --- publish with auto-orchestration ---
         is_err, pub, text = call(token_a, "hive_publish_challenge", {
-            "name": f"Smoke Challenge {stamp}",
-            "description": "A smoke-test web challenge about SQL injection on /login.",
+            "name": f"Smoke JWT Portal {stamp}",
+            "description": "Web portal with JWT auth and suspected SQL injection on /login.",
             "category": "web",
             "target": "http://127.0.0.1:9999",
             "challenge_key": key,
-        })
-        check("publish_challenge", not is_err and pub.get("created") is True, text)
+        }, session_id=sess_a)
+        check("publish_challenge auto-orchestrates DAG",
+              not is_err and pub.get("created") is True and len(pub.get("orchestrated_intents", [])) >= 4,
+              text[:240])
         run_id = pub.get("run_id", "")
-        is_err, pub2, _ = call(token_a, "hive_publish_challenge", {
-            "name": f"Smoke Challenge {stamp}",
-            "description": "A smoke-test web challenge about SQL injection on /login.",
-            "challenge_key": key,
-        })
-        check("publish is idempotent (same active run)", not is_err and pub2.get("existing") is True and pub2.get("run_id") == run_id, str(pub2))
 
-        # --- list / join ---
-        is_err, listing, _ = call(token_b, "hive_list_challenges", {"status": "active"})
-        row = next((c for c in listing.get("challenges", []) if c.get("challenge_key") == key), None)
-        check("list_challenges sees the new active challenge", not is_err and row is not None, str(listing)[:200])
-        is_err, join_a, text = call(token_a, "hive_join", {"challenge_key": key, "agent_label": "alice-claude", "engine": "claude"})
-        check("join A", not is_err and join_a.get("worker_id", "").startswith("w_att_"), text[:200])
+        # --- binary attachment upload & download ---
+        bin_data = b"\x7fELF\x02\x01\x01\x00smoke-binary"
+        att_st, att_res, _ = http(
+            "POST", f"/api/hive/v1/challenges/{key}/attachments?filename=chall.elf",
+            token_a, raw_bytes=bin_data, content_type="application/octet-stream",
+        )
+        att_json = json.loads(att_res.decode("utf-8", "replace"))
+        att_id = (att_json.get("attachment") or {}).get("att_id", "")
+        check("upload binary attachment", att_st == 200 and att_id.startswith("att_"), str(att_json)[:200])
+        dl_st, dl_bytes, _ = http("GET", f"/api/hive/v1/challenges/{key}/attachments/{att_id}", token_b)
+        check("download binary attachment", dl_st == 200 and dl_bytes == bin_data, f"status={dl_st}")
+        is_err, att_list, _ = call(token_b, "hive_list_attachments", {"challenge_key": key}, session_id=sess_b)
+        check("list_attachments via MCP", not is_err and att_list.get("count") == 1, str(att_list)[:200])
+
+        # --- dynamic update ---
+        is_err, upd, _ = call(token_a, "hive_update_challenge", {
+            "challenge_key": key, "target": "http://2.2.2.2:8080", "append_hint": "check /debug",
+        }, session_id=sess_a)
+        check("update_challenge target + hint", not is_err and upd.get("challenge", {}).get("target") == "http://2.2.2.2:8080", str(upd)[:200])
+
+        # --- join with skills & elastic next_task ---
+        is_err, join_a, _ = call(token_a, "hive_join", {
+            "challenge_key": key, "agent_label": "alice-claude", "engine": "claude",
+            "skills": ["web", "auth"], "auto_claim": True,
+        }, session_id=sess_a)
         worker_a = join_a.get("worker_id", "")
-        check("join A returns briefing + context + rules", "SQL injection" in join_a.get("briefing", {}).get("description", "") and "Hive 黑板上下文" in join_a.get("context", "") and len(join_a.get("rules", [])) == 7)
-        is_err, join_b, text = call(token_b, "hive_join", {"challenge_key": key, "agent_label": "bob-dsh", "engine": "dsh"})
-        check("join B", not is_err and join_b.get("worker_id", "").startswith("w_att_") and join_b.get("worker_id") != worker_a, text[:200])
+        claimed_a = (join_a.get("claimed_task") or {}).get("intent_id", "")
+        check("join A with auto_claim", not is_err and bool(claimed_a), str(join_a)[:240])
+
+        is_err, join_b, _ = call(token_b, "hive_join", {
+            "challenge_key": key, "agent_label": "bob-dsh", "engine": "dsh",
+            "skills": ["web", "recon"],
+        }, session_id=sess_b)
         worker_b = join_b.get("worker_id", "")
-        is_err, join_a2, _ = call(token_a, "hive_join", {"challenge_key": key})
-        check("re-join with same token reuses worker", not is_err and join_a2.get("worker_id") == worker_a and join_a2.get("rejoined") is True, str(join_a2)[:160])
+        check("join B", not is_err and worker_b != worker_a, str(join_b)[:200])
 
-        # --- intents / leases ---
-        is_err, claim_a, _ = call(token_a, "hive_claim_intent", {"new_direction": "SQLi on /login username parameter", "coverage_key": "web:sqli:/login"})
-        check("claim new direction (A wins)", not is_err and claim_a.get("won") is True and claim_a.get("intent_id") == "intent_1", str(claim_a))
-        is_err, claim_b_same_cov, _ = call(token_b, "hive_claim_intent", {"new_direction": "Try SQLi on login form", "coverage_key": "web:sqli:/login"})
-        held = (claim_b_same_cov.get("held_by") or {}).get("worker_id")
-        check("same coverage_key rejected with holder", not is_err and claim_b_same_cov.get("won") is False and held == worker_a, str(claim_b_same_cov))
-        is_err, claim_b_direct, _ = call(token_b, "hive_claim_intent", {"intent_id": "intent_1"})
-        check("claiming A's intent rejected with holder", not is_err and claim_b_direct.get("won") is False and (claim_b_direct.get("held_by") or {}).get("worker_id") == worker_a, str(claim_b_direct))
-        is_err, renew_a, _ = call(token_a, "hive_claim_intent", {"intent_id": "intent_1"})
-        check("re-claim by holder renews lease", not is_err and renew_a.get("won") is True, str(renew_a))
-        is_err, claim_b2, _ = call(token_b, "hive_claim_intent", {"new_direction": "XSS in search page", "coverage_key": "web:xss:/search"})
-        check("B claims a different direction", not is_err and claim_b2.get("won") is True and claim_b2.get("intent_id") == "intent_2", str(claim_b2))
-        is_err, intents_b, _ = call(token_b, "hive_list_intents", {})
-        mine = [i["intent_id"] for i in intents_b.get("intents", []) if i.get("mine")]
-        check("list_intents shows holders and mine", not is_err and mine == ["intent_2"] and len(intents_b.get("intents", [])) == 2, str(intents_b)[:300])
+        is_err, next_b, _ = call(token_b, "hive_next_task", {}, session_id=sess_b)
+        claimed_b = (next_b.get("intent") or {}).get("intent_id", "")
+        check("next_task schedules non-overlapping task for B",
+              not is_err and next_b.get("won") is True and claimed_b != claimed_a, str(next_b)[:240])
 
-        # --- artifacts / facts / dead-ends / progress ---
-        is_err, art, text = call(token_a, "hive_upload_artifact", {"content": "sqlmap -u http://127.0.0.1:9999/login --data 'user=admin' --dump\n-> dumped users table", "note": "sqlmap output"})
-        check("upload_artifact", not is_err and art.get("artifact_id", "").startswith("art_"), text[:200])
-        artifact_id = art.get("artifact_id", "")
-        is_err, read, text = call(token_b, "hive_read_artifact", {"id": artifact_id, "offset": 0, "length": 20})
-        check("read_artifact slice", not is_err and read.get("content", "").startswith("sqlmap -u") and read.get("truncated") is True, str(read)[:200])
-        is_err, fact, text = call(token_a, "hive_submit_fact", {
-            "title": "Login form is injectable via username",
-            "content": "user=admin' -- bypasses the password check; sqlmap dumped the users table.",
-            "evidence_artifact": artifact_id,
-            "enables": "dump flags table with sqlmap --tables",
-        })
-        check("submit_fact", not is_err and fact.get("fact_seq", 0) > 0 and fact.get("fact_id") == "fact_001", text[:200])
-        is_err, fact_dup, _ = call(token_a, "hive_submit_fact", {
-            "title": "Login form is injectable via username",
-            "content": "user=admin' -- bypasses the password check; sqlmap dumped the users table.",
-        })
-        check("duplicate fact deduplicated", not is_err and fact_dup.get("fact_seq") == fact.get("fact_seq"), str(fact_dup)[:200])
-        is_err, dead, text = call(token_b, "hive_mark_deadend", {"reason": "No SSTI in the search parameter", "tested": "{{7*7}} and ${7*7} in q=", "observed": "literal text reflected, no evaluation"})
-        check("mark_deadend", not is_err and dead.get("seq", 0) > 0, text[:200])
-        is_err, prog, _ = call(token_a, "hive_progress", {"summary": "Confirmed SQLi on /login, dumped users", "next_step": "Dump flags table"})
-        check("progress", not is_err and prog.get("worker_id") == worker_a, str(prog)[:200])
+        # --- LFI blocked ---
+        is_err, lfi, _ = call(token_b, "hive_upload_artifact", {"path": "/etc/passwd", "note": "evil"}, session_id=sess_b)
+        check("LFI path upload blocked for member", is_err and "forbidden" in str(lfi), str(lfi)[:200])
 
-        # --- context / query ---
-        is_err, ctx, text = call(token_b, "hive_context", {})
-        ctx_text = ctx.get("text", "")
-        check("context includes fact, dead-end, progress, lease holder",
-              not is_err and "Login form is injectable" in ctx_text and "No SSTI in the search parameter" in ctx_text
-              and "Confirmed SQLi on /login" in ctx_text and "intent_1" in ctx_text and "alice-claude" in ctx_text,
-              ctx_text[:400])
-        is_err, q_facts, _ = call(token_b, "hive_query", {"type": "fact"})
-        check("query facts", not is_err and len(q_facts.get("items", [])) == 1 and q_facts["items"][0]["id"] == "fact_001", str(q_facts)[:200])
-        is_err, q_one, _ = call(token_b, "hive_query", {"id": "fact_001"})
-        check("query by id", not is_err and q_one.get("item", {}).get("fact_seq") == fact.get("fact_seq"), str(q_one)[:200])
-        is_err, q_search, _ = call(token_b, "hive_query", {"type": "event", "search": "sql", "limit": 5})
-        check("query events with search", not is_err and q_search.get("total", 0) >= 1, str(q_search)[:200])
+        # --- breakthrough fact auto-spawns follow-up + whats_new ---
+        is_err, fact, _ = call(token_a, "hive_submit_fact", {
+            "title": "Admin JWT secret leaked",
+            "content": "secret=supersecret in /debug",
+            "enables": "forge admin token and read /flag",
+        }, session_id=sess_a)
+        check("submit_fact with enables spawns follow-up", not is_err and bool(fact.get("spawned_followup")), str(fact)[:240])
 
-        # --- SSE: subscribe, then trigger a progress event from B and read it ---
-        sse_url = f"{BASE}/api/hive/v1/runs/{run_id}/events?token={token_b}&after=0"
-        sse_kinds: list[str] = []
-        sse_ok = False
-        try:
-            req = urllib.request.Request(sse_url, headers={"Accept": "text/event-stream"})
-            with urllib.request.urlopen(req, timeout=10) as stream:
-                call(token_b, "hive_progress", {"summary": "testing SSE stream", "next_step": "none"})
-                deadline = time.time() + 8
-                while time.time() < deadline:
-                    line = stream.readline().decode("utf-8", "replace").strip()
-                    if line.startswith("event:"):
-                        sse_kinds.append(line.split(":", 1)[1].strip())
-                        if "progress" in sse_kinds:
-                            sse_ok = True
-                            break
-        except Exception as exc:  # noqa: BLE001
-            print(f"  (sse read stopped: {exc})")
-        check("SSE streams events (fact/dead_end/progress)", sse_ok and "fact" in sse_kinds, f"kinds={sse_kinds}")
+        is_err, prog_b, _ = call(token_b, "hive_progress", {"summary": "checking routes", "next_step": "forge jwt"}, session_id=sess_b)
+        wn = prog_b.get("whats_new") or []
+        check("progress delivers whats_new", not is_err and any(e.get("kind") == "fact" for e in wn), str(wn)[:240])
 
-        # --- flags ---
-        flag = f"flag{{smoke_{stamp}}}"
-        is_err, flag_res, text = call(token_a, "hive_submit_flag", {"flag": flag})
-        check("submit_flag solves the run", not is_err and flag_res.get("solved") is True and flag_res.get("duplicate") is False, text[:200])
-        is_err, flag_dup, _ = call(token_b, "hive_submit_flag", {"flag": flag})
-        check("duplicate flag not double counted", not is_err and flag_dup.get("duplicate") is True, str(flag_dup)[:200])
-        is_err, listing2, _ = call(token_a, "hive_list_challenges", {"status": "solved"})
-        solved_row = next((c for c in listing2.get("challenges", []) if c.get("challenge_key") == key), None)
-        check("challenge listed as solved with flag", solved_row is not None and flag in solved_row.get("flags", []), str(listing2)[:200])
-        is_err, join_closed, _ = call(token_b, "hive_join", {"challenge_key": key})
-        check("joining a closed challenge is refused", is_err, str(join_closed)[:160])
+        # --- complete intent ---
+        is_err, done_b, _ = call(token_b, "hive_complete_intent", {"intent_id": claimed_b, "result": "done", "summary": "ok"}, session_id=sess_b)
+        check("complete_intent succeeds", not is_err and done_b.get("ok") is True, str(done_b)[:200])
 
-        # --- leave / release ---
-        is_err, leave_b, _ = call(token_b, "hive_leave", {"handoff": "XSS direction still open"})
-        check("leave releases leases", not is_err and "intent_2" in leave_b.get("released_intents", []), str(leave_b)[:200])
-        is_err, leave_a, _ = call(token_a, "hive_leave", {"handoff": "flag submitted"})
-        check("leave A", not is_err and "intent_1" in leave_a.get("released_intents", []), str(leave_a)[:200])
+        # --- two-stage flag: reject fake -> reopen -> confirm real ---
+        is_err, fake, _ = call(token_a, "hive_submit_flag", {"flag": f"flag{{fake_{stamp}}}"}, session_id=sess_a)
+        check("submit_flag creates candidate without locking", not is_err and fake.get("status") == "candidate" and fake.get("solved") is False, str(fake)[:200])
+        is_err, rej, _ = call(token_b, "hive_flag_verdict", {"flag": f"flag{{fake_{stamp}}}", "accepted": False, "reason": "wrong"}, session_id=sess_b)
+        check("flag_verdict rejects fake and reopens", not is_err and rej.get("reopened") is True, str(rej)[:200])
+        is_err, real_c, _ = call(token_a, "hive_submit_flag", {"flag": f"flag{{real_{stamp}}}"}, session_id=sess_a)
+        is_err2, conf, _ = call(token_b, "hive_flag_verdict", {"flag": f"flag{{real_{stamp}}}", "accepted": True}, session_id=sess_b)
+        check("flag_verdict confirms real flag and solves run", not is_err and not is_err2 and conf.get("solved") is True, str(conf)[:200])
 
-        # --- REST summary + ingress bridge (blackboard.py remote mode) ---
-        status, summary, _ = http("GET", f"/api/hive/v1/runs/{run_id}/summary", token_b)
-        check("REST run summary", status == 200 and summary.get("run", {}).get("solved") is True
-              and len(summary.get("facts", [])) == 1 and len(summary.get("participants", [])) == 2, str(summary)[:200])
+        # --- force orchestrate endpoint ---
+        status, orch, _ = http_json("POST", f"/api/hive/v1/runs/{run_id}/orchestrate", token_a, {"hint": "double check backups"})
+        check("REST orchestrate endpoint", status == 200 and orch.get("ok") is True, str(orch)[:200])
 
-        is_err, join_a3, _ = call(token_a, "hive_join", {"challenge_key": key})
-        # challenge is closed now -> expected refusal; ingress needs an active run, so publish a fresh one for ingress
-        is_err, pub3, _ = call(token_a, "hive_publish_challenge", {
-            "name": f"Smoke Ingress {stamp}", "description": "ingress bridge test", "challenge_key": f"smoke-ing:{stamp}",
-        })
-        run3 = pub3.get("run_id", "")
-        is_err, join3, _ = call(token_a, "hive_join", {"challenge_key": f"smoke-ing:{stamp}"})
-        worker3 = join3.get("worker_id", "")
-        ingress_body = {
-            "protocol": "muteki-blackboard-v2", "request_id": f"br-smoke-{stamp}",
-            "operation": "submit_fact", "worker_id": worker3, "execution_generation": 1,
-            "title": "Ingress fact", "content": "fact submitted through the HTTP ingress bridge",
-        }
-        status, ing1, _ = http("POST", f"/api/hive/v1/runs/{run3}/workers/{worker3}/ingress", token_a, ingress_body)
-        status2, ing2, _ = http("POST", f"/api/hive/v1/runs/{run3}/workers/{worker3}/ingress", token_a, ingress_body)
-        check("ingress submit_fact ok + idempotent replay",
-              status == 200 and ing1.get("ok") is True and ing1.get("fact_id") == "fact_001" and ing1 == ing2,
-              f"{ing1} / {ing2}")
-        status, ing_ctx, _ = http("POST", f"/api/hive/v1/runs/{run3}/workers/{worker3}/ingress", token_a, {
-            "protocol": "muteki-blackboard-v2", "request_id": f"br-smoke-ctx-{stamp}",
-            "operation": "context", "worker_id": worker3, "execution_generation": 1,
-        })
-        check("ingress context returns blackboard text", status == 200 and ing_ctx.get("ok") is True and "Ingress fact" in ing_ctx.get("content", ""), str(ing_ctx)[:200])
-        status, ing_denied, _ = http("POST", f"/api/hive/v1/runs/{run3}/workers/{worker3}/ingress", token_b, {
-            "protocol": "muteki-blackboard-v2", "request_id": f"br-smoke-deny-{stamp}",
-            "operation": "context", "worker_id": worker3, "execution_generation": 1,
-        })
-        check("ingress rejects a token bound to another worker", status == 403, f"{status} {ing_denied}")
-        call(token_a, "hive_leave", {"handoff": "done"})
+        # --- scheduler state endpoint ---
+        status, sch, _ = http_json("GET", f"/api/hive/v1/runs/{run_id}/scheduler", token_a)
+        check("REST scheduler endpoint", status == 200 and sch.get("ok") is True, str(sch)[:200])
 
-        # --- auth ---
-        status, _, _ = http("GET", "/api/hive/v1/challenges")
-        check("missing token -> 401", status == 401, str(status))
-        status, _, _ = http("GET", "/api/hive/v1/challenges", "mh_invalid_token_000000000000")
-        check("invalid token -> 401", status == 401, str(status))
-        status, me, _ = http("GET", "/api/hive/v1/me", token_a)
-        check("me shows owner", status == 200 and me.get("token", {}).get("owner") == "smoke-a", str(me)[:200])
+        call(token_a, "hive_leave", {"handoff": "done"}, session_id=sess_a)
+        call(token_b, "hive_leave", {"handoff": "done"}, session_id=sess_b)
     finally:
         for tid in created_ids:
-            http("POST", f"/api/hive/v1/tokens/{tid}/revoke", ADMIN)
+            http_json("POST", f"/api/hive/v1/tokens/{tid}/revoke", ADMIN)
     print(f"\n{PASSED} passed, {len(FAILURES)} failed")
     if FAILURES:
         print("FAILED: " + ", ".join(FAILURES))

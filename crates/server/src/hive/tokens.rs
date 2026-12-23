@@ -184,6 +184,7 @@ pub fn authenticate(state: &AppState, token: &str) -> Option<HiveAuth> {
             worker_id: text("worker_id"),
             run_id: text("run_id"),
             challenge_key: text("challenge_key"),
+            session_id: None,
         };
         // Lazy touch: avoid a write on every single tool call.
         let last_used = doc["last_used_at"].as_f64().unwrap_or(0.0);
