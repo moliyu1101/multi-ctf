@@ -211,7 +211,33 @@ describe("lib/hive-client.js & index.js integration", () => {
         if (rpc.method === "tools/call") {
           seenSessions.add(sid);
           const { name, arguments: args } = rpc.params;
-          if (name === "hive_join") seenJoinArgs.push(args);
+          if (name === "hive_join") {
+            seenJoinArgs.push(args);
+            return send(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                isError: false,
+                structuredContent: {
+                  ok: true,
+                  tool: name,
+                  sessionId: sid,
+                  challenge_key: args.challenge_key,
+                  challenge_name: "ez-ssti",
+                  run_id: "run_01",
+                  worker_id: "w_01",
+                  intent: {
+                    intent_id: "intent_1",
+                    direction: "Check SSTI on /search",
+                    reclaim_count: 1,
+                    relay_handoff: "Found Jinja2 reflection on ?q=",
+                  },
+                  args,
+                },
+                content: [{ type: "text", text: JSON.stringify({ ok: true, tool: name }) }],
+              },
+            });
+          }
           return send(200, {
             jsonrpc: "2.0",
             id: rpc.id,
@@ -263,13 +289,16 @@ describe("lib/hive-client.js & index.js integration", () => {
     await assert.rejects(() => unconfigured.callTool("hive_list_challenges", {}, "tab-1"));
   });
 
-  test("index.js registers 22 tools, prompt section, CSRF-protected web routes, and disposes cleanly", async () => {
+  test("index.js registers 22 tools, prompt section, CSRF-protected auto-join/leave routes, and disposes cleanly", async () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, "muteki-hive.json");
     const tools = new Map();
     const sections = new Map();
     const routes = new Map();
     const cleanups = [];
+    const dispatchedPrompts = [];
+    const dispatchedFollowups = [];
+    let useController = true;
 
     const mockCtx = {
       tools: {
@@ -292,6 +321,27 @@ describe("lib/hive-client.js & index.js integration", () => {
             register(def) {
               routes.set(def.path, def.handler);
               return () => routes.delete(def.path);
+            },
+          };
+        }
+        if (serviceName === "sessionController" && useController) {
+          return {
+            async prompt(req, signal) {
+              assert.ok(signal instanceof AbortSignal);
+              dispatchedPrompts.push(req);
+              return { accepted: true };
+            },
+          };
+        }
+        if (serviceName === "agents") {
+          return {
+            get(sid) {
+              return {
+                id: sid,
+                followup(msg) {
+                  dispatchedFollowups.push({ sid, msg });
+                },
+              };
             },
           };
         }
@@ -368,6 +418,61 @@ describe("lib/hive-client.js & index.js integration", () => {
           body: JSON.stringify({ name: "demo-pwn", category: "pwn", description: "stack overflow" }),
         }).then((r) => r.json());
         assert.equal(pubRes.ok, true);
+
+        // One-click auto-join via sessionController.prompt
+        const joinRes = await fetch(`${uiBase}/muteki-hive/join`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-dsh-csrf": csrf },
+          body: JSON.stringify({
+            sessionId: "sess-alpha",
+            challengeKey: "web:ez-ssti",
+            challengeName: "ez-ssti",
+            autoClaim: true,
+            autoStart: true,
+          }),
+        }).then((r) => r.json());
+        assert.equal(joinRes.ok, true);
+        assert.equal(joinRes.dispatched, true);
+        assert.equal(joinRes.dispatchMethod, "sessionController");
+        assert.equal(dispatchedPrompts.length, 1);
+        assert.equal(dispatchedPrompts[0].sessionId, "sess-alpha");
+        assert.match(dispatchedPrompts[0].content[0].text, /不要.*hive_join/);
+        assert.match(dispatchedPrompts[0].content[0].text, /relay_handoff/);
+        assert.equal(joinRes.binding.challengeKey, "web:ez-ssti");
+        assert.equal(joinRes.binding.intent.intentId, "intent_1");
+
+        // State endpoint reflects binding for that exact session only
+        const stAlpha = await fetch(`${uiBase}/muteki-hive/state?sessionId=sess-alpha`).then((r) => r.json());
+        const stBeta = await fetch(`${uiBase}/muteki-hive/state?sessionId=sess-beta`).then((r) => r.json());
+        assert.equal(stAlpha.binding.challengeKey, "web:ez-ssti");
+        assert.equal(stBeta.binding, null);
+
+        // Leave clears binding
+        const leaveRes = await fetch(`${uiBase}/muteki-hive/leave`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-dsh-csrf": csrf },
+          body: JSON.stringify({ sessionId: "sess-alpha" }),
+        }).then((r) => r.json());
+        assert.equal(leaveRes.ok, true);
+        const stAlphaAfter = await fetch(`${uiBase}/muteki-hive/state?sessionId=sess-alpha`).then((r) => r.json());
+        assert.equal(stAlphaAfter.binding, null);
+
+        // Fallback dispatch via agent.followup when sessionController is absent
+        useController = false;
+        const joinFallback = await fetch(`${uiBase}/muteki-hive/join`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-dsh-csrf": csrf },
+          body: JSON.stringify({
+            sessionId: "sess-beta",
+            challengeKey: "web:ez-ssti",
+            autoStart: true,
+          }),
+        }).then((r) => r.json());
+        assert.equal(joinFallback.ok, true);
+        assert.equal(joinFallback.dispatched, true);
+        assert.equal(joinFallback.dispatchMethod, "agent.followup");
+        assert.equal(dispatchedFollowups.length, 1);
+        assert.equal(dispatchedFollowups[0].sid, "sess-beta");
 
         // Direct tool execution through registered Cordis tool
         const who = await tools.get("hive_whoami").execute({}, { session: { id: "win-a" } });

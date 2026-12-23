@@ -7,10 +7,12 @@
 - **原生内置 22 个 `hive_*` 工具**：无需手动编辑 MCP JSON 配置，安装即用（`hive_publish_challenge`、`hive_list_challenges`、`hive_join`、`hive_next_task`、`hive_complete_intent`、`hive_orchestrate`、`hive_submit_fact`、`hive_mark_deadend`、`hive_submit_flag`、`hive_flag_verdict`、`hive_progress`、`hive_leave` 等）。
 - **多窗口会话隔离**：每个 DSH 对话标签页自动分配独立的 `Mcp-Session-Id`，并行解不同题目互不串台。
 - **自动注入协同规范**：连上平台后自动向系统提示词注入 Muteki Hive 铁律（`<untrusted_blackboard_data>` 防提示注入、两段式 Flag 验证、掉线接力 `relay_handoff`、心跳保活与 `whats_new` 增量同步），无需再额外装 skill。
-- **可视化侧栏与会话题板**：
-  - 输入框底部实时状态胶囊（已连接 / 未配置 / 离线 + 活跃题数）
-  - **题板协同**：状态筛选、在线子蜂、任务 DAG、事实/死路/附件详情抽屉、一键「让本会话加入」、触发自动编排
-  - **发布题目**：在 DSH 内直接向全队发题
+- **对话页原生协同 UI 与一键自动加入**：
+  - 对话页右上角 `Hive` 状态按钮 + 右侧滑出协同抽屉（无需离开当前对话）
+  - 输入框底部可点击状态胶囊（已连接 / 已加入某题 / 活跃题数）
+  - 会话内完整 `Muteki Hive` 标签页与侧栏蜂巢图标工作台
+  - **题板协同**：点击「让本会话加入」直接调用宿主 `hive_join(auto_claim=true)` 并通过 `sessionController.prompt` 自动发送开工指令（无需复制粘贴提示词）；也支持「仅加入」和「离开房间」
+  - **发布题目**：在 DSH 内直接向全队发题并一键让本会话加入开工
   - **连接设置**：填写 Hive URL、Bearer Token、Agent 昵称与擅长方向，支持一键保存并测试连接（延迟 + 身份 + MCP 22 工具检测）
 
 ## 安装方式

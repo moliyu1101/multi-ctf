@@ -66,6 +66,7 @@ export function createHiveClient(getConfig, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   const hostPrefix = safeSessionSegment(opts.hostname ?? os.hostname()).slice(0, 16);
   const sessionIds = new Map();
+  const sessionBindings = new Map();
   const initializedSessions = new Set();
   const initPromises = new Map();
   let lastCredFingerprint = "";
@@ -77,7 +78,55 @@ export function createHiveClient(getConfig, opts = {}) {
       initializedSessions.clear();
       initPromises.clear();
       sessionIds.clear();
+      sessionBindings.clear();
       lastCredFingerprint = fp;
+    }
+  }
+
+  function extractIntentInfo(res) {
+    const intent = res?.intent || res?.claimed_intent || res?.task || null;
+    if (!intent || typeof intent !== "object") return null;
+    return {
+      intentId: String(intent.intent_id || intent.id || ""),
+      direction: String(intent.direction || intent.goal || ""),
+      reclaimCount: Number(intent.reclaim_count || 0),
+      relayHandoff: String(intent.relay_handoff || ""),
+    };
+  }
+
+  function recordBindingFromTool(toolName, args, result, sessionKey) {
+    const key = safeSessionSegment(sessionKey);
+    if (!result || typeof result !== "object") return;
+    if (toolName === "hive_join") {
+      const ch = result.challenge && typeof result.challenge === "object" ? result.challenge : {};
+      const run = result.run && typeof result.run === "object" ? result.run : {};
+      const p = result.participant && typeof result.participant === "object" ? result.participant : {};
+      const challengeKey = String(
+        result.challenge_key || ch.challenge_key || args?.challenge_key || "",
+      );
+      if (!challengeKey) return;
+      sessionBindings.set(key, {
+        sessionKey: key,
+        mcpSessionId: sessionIdOf(key),
+        challengeKey,
+        challengeName: String(result.challenge_name || ch.name || challengeKey),
+        runId: String(result.run_id || run.run_id || ch.run_id || ""),
+        workerId: String(result.worker_id || p.worker_id || ""),
+        intent: extractIntentInfo(result),
+        joinedAt: Date.now(),
+      });
+      return;
+    }
+    if (toolName === "hive_next_task" || toolName === "hive_claim_intent") {
+      const existing = sessionBindings.get(key);
+      const intent = extractIntentInfo(result);
+      if (existing && intent && intent.intentId) {
+        sessionBindings.set(key, { ...existing, intent });
+      }
+      return;
+    }
+    if (toolName === "hive_leave") {
+      sessionBindings.delete(key);
     }
   }
 
@@ -309,19 +358,24 @@ export function createHiveClient(getConfig, opts = {}) {
       throw new Error(String(errText));
     }
 
+    let parsedResult;
     if (result && result.structuredContent !== undefined && result.structuredContent !== null) {
-      return result.structuredContent;
-    }
-
-    const text = Array.isArray(result?.content) ? result.content.find((c) => c?.type === "text")?.text : undefined;
-    if (typeof text === "string") {
-      try {
-        return JSON.parse(text);
-      } catch {
-        return { ok: true, text };
+      parsedResult = result.structuredContent;
+    } else {
+      const text = Array.isArray(result?.content) ? result.content.find((c) => c?.type === "text")?.text : undefined;
+      if (typeof text === "string") {
+        try {
+          parsedResult = JSON.parse(text);
+        } catch {
+          parsedResult = { ok: true, text };
+        }
+      } else {
+        parsedResult = result ?? { ok: true };
       }
     }
-    return result ?? { ok: true };
+
+    recordBindingFromTool(toolName, preparedArgs, parsedResult, key);
+    return parsedResult;
   }
 
   async function health(overrideConfig, timeoutMs = 8000) {
@@ -441,6 +495,16 @@ export function createHiveClient(getConfig, opts = {}) {
     initializedSessions.clear();
     initPromises.clear();
     sessionIds.clear();
+    sessionBindings.clear();
+  }
+
+  function getSessionBinding(sessionKey) {
+    if (!sessionKey) return null;
+    return sessionBindings.get(safeSessionSegment(sessionKey)) ?? null;
+  }
+
+  function listSessionBindings() {
+    return [...sessionBindings.values()];
   }
 
   return {
@@ -458,5 +522,7 @@ export function createHiveClient(getConfig, opts = {}) {
     diagnose,
     resetSessions,
     getSessionId: sessionIdOf,
+    getSessionBinding,
+    listSessionBindings,
   };
 }

@@ -1,11 +1,13 @@
 /* Muteki Hive 协同蜂群 (dsh-muteki-hive) Web / Desktop Client
  *
- * 三个界面入口：
- *  1. conversation.input.dock — 实时连接状态胶囊（在线题数 / 成员身份 / 连接状态）
- *  2. conversation.view       — 会话内「Muteki Hive」工作台
- *  3. sidebar.panellist + main — 侧栏蜂巢图标独立工作台
+ * 四个原生界面入口：
+ *  1. conversation.session.header.actions — 对话页顶部 Hive 状态按钮 + 右侧滑出协同抽屉（Portal 到 body）
+ *  2. conversation.input.dock             — 输入框底部可点击实时状态胶囊（点开同会话抽屉）
+ *  3. conversation.view                   — 会话内「Muteki Hive」完整标签页工作台
+ *  4. sidebar.panellist + main            — 侧栏蜂巢图标全局工作台
  *
- * 三个标签页：题板协同 / 发布题目 / 连接设置
+ * 一键自动加入：点击「让本会话加入」直接调用宿主 /muteki-hive/join：
+ * 绑定当前会话 Mcp-Session-Id → 调 hive_join(auto_claim=true) → 通过 sessionController.prompt 自动开工！
  */
 window.__ModuleLoader__.load({
   id: "dsh-muteki-hive",
@@ -15,6 +17,8 @@ window.__ModuleLoader__.load({
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
     var React = require("react");
+    var ReactDOM = null;
+    try { ReactDOM = require("react-dom"); } catch (e) {}
     var h = React.createElement;
     var useState = React.useState;
     var useEffect = React.useEffect;
@@ -24,9 +28,11 @@ window.__ModuleLoader__.load({
     var PANEL_ID = "muteki-hive-panel";
     var TAB_LABEL = "Muteki Hive";
     var API_BASE = "/muteki-hive";
+    var DRAWER_EVENT = "dsh-muteki-hive:toggle-drawer";
+    var BINDING_EVENT = "dsh-muteki-hive:binding-changed";
     var POLL_MS = 8000;
-    var DOCK_POLL_MS = 12000;
-    var TOAST_MS = 3200;
+    var CHIP_POLL_MS = 10000;
+    var TOAST_MS = 3500;
 
     var CATEGORIES = ["web", "pwn", "rev", "crypto", "misc", "forensics"];
     var CATEGORY_LABEL = {
@@ -62,15 +68,22 @@ window.__ModuleLoader__.load({
       "body[data-ds-dark-theme]{--mh-bg:#0d1320;--mh-panel:#121b2d;--mh-card:#162238;--mh-border:rgba(148,163,184,.2);--mh-border-strong:rgba(148,163,184,.36);--mh-ink:#edf2f7;--mh-ink-2:#cbd5e1;--mh-muted:#94a3b8;--mh-accent:#fbbf24;--mh-accent-2:#f59e0b;--mh-accent-soft:rgba(251,191,36,.15);--mh-ok:#22c55e;--mh-ok-soft:rgba(34,197,94,.16);--mh-warn:#f59e0b;--mh-warn-soft:rgba(245,158,11,.16);--mh-err:#f87171;--mh-err-soft:rgba(248,113,113,.16);--mh-info:#60a5fa;--mh-info-soft:rgba(96,165,250,.15);--mh-input:#0f172a}",
       "@keyframes mhPulse{0%,100%{opacity:1}50%{opacity:.45}}",
       ".mh-dock-wrap{display:flex;justify-content:center;width:100%}",
-      ".mh-dock{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--mh-border);background:var(--mh-panel);color:var(--mh-ink-2);font-size:11px;line-height:16px;white-space:nowrap;user-select:none;cursor:default}",
-      ".mh-dock.is-ok{border-color:rgba(34,197,94,.42);background:var(--mh-ok-soft)}",
-      ".mh-dock.is-warn{border-color:rgba(245,158,11,.42);background:var(--mh-warn-soft)}",
-      ".mh-dock.is-err{border-color:rgba(239,68,68,.42);background:var(--mh-err-soft)}",
+      ".mh-chip,.mh-dock{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--mh-border);background:var(--mh-panel);color:var(--mh-ink-2);font-size:11.5px;line-height:18px;white-space:nowrap;user-select:none;cursor:pointer;font-family:inherit;transition:background .15s,border-color .15s}",
+      ".mh-chip:hover,.mh-dock:hover{border-color:var(--mh-border-strong);background:var(--mh-card)}",
+      ".mh-chip.is-ok,.mh-dock.is-ok{border-color:rgba(34,197,94,.45);background:var(--mh-ok-soft);color:var(--mh-ok)}",
+      ".mh-chip.is-warn,.mh-dock.is-warn{border-color:rgba(245,158,11,.45);background:var(--mh-warn-soft);color:var(--mh-warn)}",
+      ".mh-chip.is-err,.mh-dock.is-err{border-color:rgba(239,68,68,.45);background:var(--mh-err-soft);color:var(--mh-err)}",
+      ".mh-chip.is-info,.mh-dock.is-info{border-color:rgba(59,130,246,.42);background:var(--mh-info-soft);color:var(--mh-info)}",
+      ".mh-dock{font-size:11px;line-height:16px}",
       ".mh-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--mh-muted)}",
       ".mh-dot.is-ok{background:var(--mh-ok)}",
       ".mh-dot.is-warn{background:var(--mh-warn)}",
       ".mh-dot.is-err{background:var(--mh-err)}",
+      ".mh-dot.is-info{background:var(--mh-info)}",
       ".mh-dot.is-pulse{animation:mhPulse 1.6s ease-in-out infinite}",
+      ".mh-backdrop{position:fixed;inset:0;z-index:9900;background:rgba(2,6,23,.45);backdrop-filter:blur(2px);display:flex;justify-content:flex-end}",
+      ".mh-drawer{width:min(460px,96vw);height:100vh;display:flex;flex-direction:column;background:var(--mh-bg);border-left:1px solid var(--mh-border-strong);box-shadow:-16px 0 42px rgba(0,0,0,.38)}",
+      ".mh-drawer-bar{flex:none;display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--mh-border);background:var(--mh-panel);font-size:12px;color:var(--mh-muted)}",
       ".mh-root,.mh-root *{box-sizing:border-box}",
       ".mh-root{display:flex;flex-direction:column;flex:1;min-height:0;background:var(--mh-bg);color:var(--mh-ink);font-size:13px;line-height:1.5;font-family:var(--dsw-font-family,system-ui,-apple-system,'Segoe UI',sans-serif)}",
       ".mh-header{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--mh-border);background:var(--mh-panel)}",
@@ -79,6 +92,8 @@ window.__ModuleLoader__.load({
       ".mh-title{font-size:15px;font-weight:700;margin:0;color:var(--mh-ink)}",
       ".mh-sub{font-size:11px;color:var(--mh-muted);margin:1px 0 0}",
       ".mh-header-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
+      ".mh-session-strip{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--mh-border);background:var(--mh-card);font-size:12px}",
+      ".mh-session-strip.is-joined{background:var(--mh-ok-soft);border-bottom-color:rgba(34,197,94,.35)}",
       ".mh-nav{flex:none;display:flex;gap:4px;padding:0 16px;border-bottom:1px solid var(--mh-border);background:var(--mh-panel)}",
       ".mh-tab{padding:9px 14px;font-size:12.5px;font-weight:500;color:var(--mh-muted);border:none;border-bottom:2px solid transparent;background:transparent;cursor:pointer;font-family:inherit}",
       ".mh-tab:hover{color:var(--mh-ink)}",
@@ -88,6 +103,7 @@ window.__ModuleLoader__.load({
       ".mh-between{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}",
       ".mh-card{border:1px solid var(--mh-border);border-radius:10px;background:var(--mh-panel);padding:12px 14px;display:flex;flex-direction:column;gap:8px}",
       ".mh-card.is-soft{background:var(--mh-card)}",
+      ".mh-card.is-current{border-color:rgba(34,197,94,.55);box-shadow:0 0 0 1px rgba(34,197,94,.2)}",
       ".mh-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 12px;border-radius:7px;border:1px solid var(--mh-border);background:var(--mh-panel);color:var(--mh-ink);font-size:12px;font-weight:500;line-height:1.3;cursor:pointer;font-family:inherit;text-decoration:none;white-space:nowrap}",
       ".mh-btn:hover:not(:disabled){border-color:var(--mh-border-strong);background:var(--mh-card)}",
       ".mh-btn:disabled{opacity:.5;cursor:not-allowed}",
@@ -107,7 +123,7 @@ window.__ModuleLoader__.load({
       ".mh-input,.mh-select,.mh-textarea{width:100%;padding:7px 10px;border-radius:7px;border:1px solid var(--mh-border);background:var(--mh-input);color:var(--mh-ink);font-size:12.5px;font-family:inherit;outline:none}",
       ".mh-input:focus,.mh-select:focus,.mh-textarea:focus{border-color:var(--mh-accent)}",
       ".mh-textarea{min-height:84px;resize:vertical;line-height:1.45}",
-      ".mh-grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}",
+      ".mh-grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}",
       ".mh-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;word-break:break-all}",
       ".mh-muted{color:var(--mh-muted);font-size:11.5px}",
       ".mh-banner{padding:9px 12px;border-radius:8px;font-size:12px;border:1px solid var(--mh-border);background:var(--mh-card)}",
@@ -117,7 +133,7 @@ window.__ModuleLoader__.load({
       ".mh-detail{margin-top:4px;padding-top:10px;border-top:1px dashed var(--mh-border);display:flex;flex-direction:column;gap:8px}",
       ".mh-detail-sec{font-size:11.5px;font-weight:700;color:var(--mh-ink-2);margin:0 0 4px}",
       ".mh-list-item{padding:6px 8px;border-radius:6px;background:var(--mh-card);border:1px solid var(--mh-border);font-size:11.5px;margin-bottom:4px}",
-      ".mh-toast{position:fixed;right:20px;bottom:20px;z-index:9999;padding:9px 14px;border-radius:8px;background:#111827;color:#f8fafc;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.32)}",
+      ".mh-toast{position:fixed;right:20px;bottom:20px;z-index:9999;padding:9px 14px;border-radius:8px;background:#111827;color:#f8fafc;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.38)}",
       ".mh-toast.is-err{background:#991b1b}",
       ".mh-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;user-select:none}",
       ".mh-empty{text-align:center;padding:28px 14px;color:var(--mh-muted);font-size:12.5px;border:1px dashed var(--mh-border);border-radius:10px}",
@@ -131,6 +147,40 @@ window.__ModuleLoader__.load({
       return function () {
         if (style.parentNode) style.parentNode.removeChild(style);
       };
+    }
+
+    function renderPortal(node) {
+      if (ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && document.body) {
+        return ReactDOM.createPortal(node, document.body);
+      }
+      return node;
+    }
+
+    function resolveSessionId(props) {
+      if (props) {
+        if (typeof props.sessionId === "string" && props.sessionId.trim()) return props.sessionId.trim();
+        if (typeof props.conversationId === "string" && props.conversationId.trim()) return props.conversationId.trim();
+        if (props.session && typeof props.session.id === "string" && props.session.id.trim()) return props.session.id.trim();
+      }
+      return "";
+    }
+
+    function shortSession(id) {
+      var s = String(id || "");
+      if (s.length <= 16) return s;
+      return s.slice(0, 6) + "…" + s.slice(-6);
+    }
+
+    function emitBindingChanged() {
+      try {
+        window.dispatchEvent(new CustomEvent(BINDING_EVENT));
+      } catch (e) {}
+    }
+
+    function emitToggleDrawer(sessionId, tab) {
+      try {
+        window.dispatchEvent(new CustomEvent(DRAWER_EVENT, { detail: { sessionId: sessionId || "", tab: tab || "" } }));
+      } catch (e) {}
     }
 
     var cachedCsrf = "";
@@ -181,60 +231,6 @@ window.__ModuleLoader__.load({
         });
     }
 
-    function copyText(text) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          navigator.clipboard.writeText(String(text || "")).catch(function () {});
-          return true;
-        }
-      } catch (e) {}
-      return false;
-    }
-
-    function fillComposerInput(text) {
-      var val = String(text || "");
-      try {
-        var isVisible = function (el) {
-          if (!el || el.disabled || el.readOnly) return false;
-          var r = el.getBoundingClientRect();
-          return r.width > 40 && r.height > 12;
-        };
-        var areas = Array.prototype.slice.call(document.querySelectorAll("textarea")).filter(isVisible);
-        var ta = areas.length ? areas[areas.length - 1] : null;
-        if (ta) {
-          var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
-          if (setter && typeof setter.set === "function") setter.set.call(ta, val);
-          else ta.value = val;
-          ta.focus();
-          try { ta.setSelectionRange(val.length, val.length); } catch (e) {}
-          ta.dispatchEvent(new Event("input", { bubbles: true }));
-          ta.dispatchEvent(new Event("change", { bubbles: true }));
-          return true;
-        }
-        var eds = Array.prototype.slice
-          .call(document.querySelectorAll('[contenteditable="true"], [role="textbox"][contenteditable]'))
-          .filter(isVisible);
-        var ed = eds.length ? eds[eds.length - 1] : null;
-        if (ed) {
-          ed.focus();
-          var sel = window.getSelection();
-          var range = document.createRange();
-          range.selectNodeContents(ed);
-          sel.removeAllRanges();
-          sel.addRange(range);
-          var inserted = false;
-          try { inserted = document.execCommand("insertText", false, val); } catch (e) {}
-          if (!inserted) {
-            ed.textContent = val;
-            ed.dispatchEvent(new Event("input", { bubbles: true }));
-          }
-          return true;
-        }
-      } catch (e) {}
-      copyText(val);
-      return false;
-    }
-
     function HoneycombIcon(props) {
       var size = (props && props.size) || 16;
       return h(
@@ -249,21 +245,6 @@ window.__ModuleLoader__.load({
       return String((ch && (ch.challenge_key || ch.key || ch.id)) || "");
     }
 
-    function buildJoinPrompt(ch, cfg) {
-      var ck = challengeKeyOf(ch);
-      var name = String((ch && ch.name) || ck);
-      var labelPart = cfg && cfg.agentLabel ? ', agent_label="' + cfg.agentLabel + '"' : "";
-      var skillsArr = cfg && Array.isArray(cfg.skills) && cfg.skills.length > 0 ? cfg.skills : [];
-      var skillsPart = skillsArr.length > 0 ? ", skills=" + JSON.stringify(skillsArr) : "";
-      return (
-        "请加入 Muteki Hive 协同房间「" + name + "」（challenge_key: `" + ck + "`）。\n" +
-        "步骤：\n" +
-        "1. 调用 `hive_join(challenge_key=\"" + ck + "\", engine=\"dsh\", auto_claim=true" + labelPart + skillsPart + ")` 加入并领取最高分任务。\n" +
-        "2. 如返回了附件，先调 `hive_list_attachments` 用 shell 下载到本地分析；如 `intent.reclaim_count > 0`，先读 `intent.relay_handoff` 接着上一任进度推进。\n" +
-        "3. 每 4-5 分钟调 `hive_progress` 保活并查看 `whats_new`，得到可验证突破用 `hive_submit_fact(enables=...)` 同步给队友，排除方向用 `hive_mark_deadend`。"
-      );
-    }
-
     function statusMeta(status) {
       if (status === "connected") return { cls: "is-ok", dot: "is-ok", text: "已连接" };
       if (status === "unconfigured") return { cls: "is-warn", dot: "is-warn", text: "未配置" };
@@ -271,63 +252,45 @@ window.__ModuleLoader__.load({
       return { cls: "is-err", dot: "is-err is-pulse", text: "离线" };
     }
 
-    /* ---------------- 输入框底部状态胶囊 ---------------- */
-    function HiveDockBadge() {
-      var statePair = useState(null);
-      var state = statePair[0];
-      var setState = statePair[1];
+    function stateQueryPath(sessionId) {
+      return sessionId ? "state?sessionId=" + encodeURIComponent(sessionId) : "state";
+    }
+
+    function useHiveSummary(sessionId) {
+      var pair = useState(null);
+      var state = pair[0];
+      var setState = pair[1];
 
       useEffect(function () {
         var alive = true;
         function load() {
           if (typeof document !== "undefined" && document.hidden) return;
-          apiGet("state").then(function (data) {
+          apiGet(stateQueryPath(sessionId)).then(function (data) {
             if (alive && data && data.ok) setState(data);
           });
         }
         load();
-        var timer = setInterval(load, DOCK_POLL_MS);
+        var timer = setInterval(load, CHIP_POLL_MS);
+        window.addEventListener(BINDING_EVENT, load);
         return function () {
           alive = false;
           clearInterval(timer);
+          window.removeEventListener(BINDING_EVENT, load);
         };
-      }, []);
+      }, [sessionId]);
 
-      var status = state ? state.status : "unconfigured";
-      var meta = statusMeta(status);
-      var challenges = state && Array.isArray(state.challenges) ? state.challenges : [];
-      var activeCount = challenges.filter(function (c) {
-        return c && (c.status === "active" || c.status === "pending_flag");
-      }).length;
-      var meToken = state && state.me ? (state.me.token || state.me) : null;
-      var owner = meToken ? String(meToken.owner || meToken.label || "") : "";
-      var label =
-        status === "connected"
-          ? "Hive 在线 · " + activeCount + " 题" + (owner ? " · " + owner : "")
-          : status === "unconfigured"
-            ? "Hive 未配置"
-            : status === "disabled"
-              ? "Hive 已禁用"
-              : "Hive 离线";
-
-      return h(
-        "div",
-        { className: "mh-dock-wrap" },
-        h(
-          "span",
-          {
-            className: "mh-dock " + meta.cls,
-            title: state && state.config && state.config.url ? state.config.url : "打开侧栏 Muteki Hive 面板配置连接",
-          },
-          h("span", { className: "mh-dot " + meta.dot }),
-          h("span", null, label),
-        ),
-      );
+      return state;
     }
 
     /* ---------------- 主工作台组件 ---------------- */
-    function HiveWorkbench() {
-      var tabPair = useState("board");
+    function HiveWorkbench(props) {
+      var propSessionId = resolveSessionId(props);
+      var inputActions = props && props.inputActions ? props.inputActions : null;
+      var inDrawer = Boolean(props && props.inDrawer);
+      var onRequestClose = props && typeof props.onClose === "function" ? props.onClose : null;
+      var initialTab = (props && props.initialTab) || "board";
+
+      var tabPair = useState(initialTab);
       var tab = tabPair[0];
       var setTab = tabPair[1];
 
@@ -342,6 +305,14 @@ window.__ModuleLoader__.load({
       var loadingPair = useState(false);
       var loading = loadingPair[0];
       var setLoading = loadingPair[1];
+
+      var joiningPair = useState("");
+      var joiningKey = joiningPair[0];
+      var setJoiningKey = joiningPair[1];
+
+      var leavingPair = useState(false);
+      var leaving = leavingPair[0];
+      var setLeaving = leavingPair[1];
 
       var toastPair = useState(null);
       var toast = toastPair[0];
@@ -438,7 +409,7 @@ window.__ModuleLoader__.load({
 
       var refresh = useCallback(function (manual) {
         if (manual) setLoading(true);
-        return apiGet("state").then(function (data) {
+        return apiGet(stateQueryPath(propSessionId)).then(function (data) {
           if (manual) setLoading(false);
           if (data && data.ok) {
             setState(data);
@@ -454,7 +425,7 @@ window.__ModuleLoader__.load({
             notify((data && data.error) || "刷新失败", true);
           }
         });
-      }, [formInited]);
+      }, [formInited, propSessionId]);
 
       useEffect(function () {
         refresh(false);
@@ -464,6 +435,9 @@ window.__ModuleLoader__.load({
         }, POLL_MS);
         return function () { clearInterval(timer); };
       }, [refresh]);
+
+      var effectiveSessionId = propSessionId || (state && state.sessionId) || "";
+      var binding = state && state.binding ? state.binding : null;
 
       function loadDetail(ch) {
         var ck = challengeKeyOf(ch);
@@ -493,10 +467,61 @@ window.__ModuleLoader__.load({
         loadDetail(ch);
       }
 
-      function handleJoin(ch) {
-        var prompt = buildJoinPrompt(ch, state && state.config);
-        var filled = fillComposerInput(prompt);
-        notify(filled ? "已填入加入指令到聊天输入框，直接发送即可" : "已复制加入指令到剪贴板", false);
+      function handleJoin(ch, autoStart) {
+        var ck = challengeKeyOf(ch);
+        var name = String((ch && ch.name) || ck);
+        if (!ck) return notify("缺少 challenge_key", true);
+        setJoiningKey(ck);
+        apiPost("join", {
+          sessionId: effectiveSessionId,
+          challengeKey: ck,
+          challengeName: name,
+          autoClaim: true,
+          autoStart: autoStart !== false,
+        }).then(function (res) {
+          setJoiningKey("");
+          if (!res || !res.ok) {
+            return notify((res && res.error) || "自动加入失败", true);
+          }
+          emitBindingChanged();
+          if (autoStart !== false) {
+            if (res.dispatched) {
+              notify("已自动加入「" + name + "」并启动解题", false);
+              if (inDrawer && onRequestClose) {
+                setTimeout(onRequestClose, 600);
+              }
+            } else if (inputActions && typeof inputActions.setDraft === "function" && typeof inputActions.submit === "function") {
+              inputActions.setDraft(res.kickoffText || "");
+              inputActions.submit();
+              notify("已加入「" + name + "」并通过会话输入自动开工", false);
+              if (inDrawer && onRequestClose) {
+                setTimeout(onRequestClose, 600);
+              }
+            } else {
+              notify("已加入房间「" + name + "」（" + (res.dispatchError || "请在对话中发消息开始") + "）", false);
+            }
+          } else {
+            notify("本会话已绑定到「" + name + "」并认领任务", false);
+          }
+          refresh(false);
+        });
+      }
+
+      function handleLeave() {
+        setLeaving(true);
+        apiPost("leave", {
+          sessionId: effectiveSessionId,
+          handoff: "用户从 DSH 会话界面手动离开房间",
+        }).then(function (res) {
+          setLeaving(false);
+          if (res && res.ok) {
+            emitBindingChanged();
+            notify("已离开房间并释放任务租约", false);
+            refresh(false);
+          } else {
+            notify((res && res.error) || "离开失败", true);
+          }
+        });
       }
 
       function handleOrchestrate(ch) {
@@ -522,6 +547,7 @@ window.__ModuleLoader__.load({
           if (res && res.ok) {
             notify("已删除题目", false);
             if (expandedKey === ck) setExpandedKey("");
+            emitBindingChanged();
             refresh(false);
           } else {
             notify((res && res.error) || "删除失败（需 admin 权限）", true);
@@ -554,6 +580,7 @@ window.__ModuleLoader__.load({
           if (res && res.ok) {
             setCfgToken("");
             setDiag(res.diag || null);
+            emitBindingChanged();
             notify(clearToken ? "已清除 Token" : (res.diag && res.diag.ok ? "保存并连接成功" : "已保存配置"), false);
             refresh(false);
           } else {
@@ -650,7 +677,7 @@ window.__ModuleLoader__.load({
                 }, f[1]);
               }),
             ),
-            h("span", { className: "mh-muted" }, "共 " + filtered.length + " 题 · 每 8s 自动刷新"),
+            h("span", { className: "mh-muted" }, "共 " + filtered.length + " 题 · 8s 自动刷新"),
           ),
           filtered.length === 0
             ? h("div", { className: "mh-empty" }, "当前筛选下暂无题目，可切换到「发布题目」创建新题。")
@@ -666,10 +693,12 @@ window.__ModuleLoader__.load({
                 var isExpanded = expandedKey === ck;
                 var detail = detailsMap[ck];
                 var isBusy = detailBusy === ck;
+                var isCurrent = Boolean(binding && binding.challengeKey === ck);
+                var isJoining = joiningKey === ck;
 
                 return h(
                   "div",
-                  { key: ck, className: "mh-card" },
+                  { key: ck, className: "mh-card" + (isCurrent ? " is-current" : "") },
                   h(
                     "div",
                     { className: "mh-between" },
@@ -679,20 +708,40 @@ window.__ModuleLoader__.load({
                       h("span", { style: { fontWeight: 700, fontSize: "13.5px" } }, (ch && ch.name) || ck),
                       h("span", { className: "mh-pill" }, CATEGORY_LABEL[cat] || cat.toUpperCase()),
                       h("span", { className: "mh-pill " + stCls }, STATUS_LABEL[st] || st),
+                      isCurrent ? h("span", { className: "mh-pill is-ok" }, "✓ 本会话已加入") : null,
                     ),
                     h(
                       "div",
                       { className: "mh-row" },
-                      h("button", {
-                        type: "button",
-                        className: "mh-btn is-primary is-sm",
-                        onClick: function () { handleJoin(ch); },
-                      }, "让本会话加入"),
+                      isCurrent
+                        ? h("button", {
+                            type: "button",
+                            className: "mh-btn is-danger is-sm",
+                            disabled: leaving,
+                            onClick: handleLeave,
+                          }, leaving ? "离开中…" : "离开房间")
+                        : h(
+                            React.Fragment,
+                            null,
+                            h("button", {
+                              type: "button",
+                              className: "mh-btn is-primary is-sm",
+                              disabled: Boolean(joiningKey),
+                              onClick: function () { handleJoin(ch, true); },
+                            }, isJoining ? "加入中…" : "让本会话加入"),
+                            h("button", {
+                              type: "button",
+                              className: "mh-btn is-sm",
+                              disabled: Boolean(joiningKey),
+                              title: "仅绑定房间并领取任务，不自动发送启动消息",
+                              onClick: function () { handleJoin(ch, false); },
+                            }, "仅加入"),
+                          ),
                       h("button", {
                         type: "button",
                         className: "mh-btn is-sm",
                         onClick: function () { toggleExpand(ch); },
-                      }, isExpanded ? "收起详情" : "查看详情"),
+                      }, isExpanded ? "收起详情" : "详情"),
                     ),
                   ),
                   h(
@@ -700,7 +749,7 @@ window.__ModuleLoader__.load({
                     { className: "mh-row mh-muted" },
                     h("span", { className: "mh-mono" }, ck),
                     ch && ch.target ? h("span", { className: "mh-mono" }, "· " + ch.target) : null,
-                    h("span", null, "· 在线子蜂 " + bees),
+                    h("span", null, "· 子蜂 " + bees),
                     totalIntents > 0 ? h("span", null, "· 任务 " + doneIntents + "/" + totalIntents) : null,
                     attCount > 0 ? h("span", null, "· 附件 " + attCount) : null,
                   ),
@@ -801,7 +850,7 @@ window.__ModuleLoader__.load({
                 }))
             : null,
           !isBusy && detail && participants.length === 0 && intents.length === 0 && facts.length === 0 && deadEnds.length === 0 && attachments.length === 0
-            ? h("div", { className: "mh-muted" }, "黑板尚无记录，点击「让本会话加入」即可开始协同。")
+            ? h("div", { className: "mh-muted" }, "黑板尚无记录，点击「让本会话加入」即可直接开工。")
             : null,
         );
       }
@@ -868,12 +917,13 @@ window.__ModuleLoader__.load({
               pubBusy ? "发布中…" : "发布到 Hive 平台")),
           createdCh && challengeKeyOf(createdCh)
             ? h("div", { className: "mh-banner is-ok mh-between" },
-                h("span", null, "已发布：" + (createdCh.name || challengeKeyOf(createdCh)) + " (" + challengeKeyOf(createdCh) + ")"),
+                h("span", null, "已发布：" + (createdCh.name || challengeKeyOf(createdCh))),
                 h("button", {
                   type: "button",
-                  className: "mh-btn is-sm",
-                  onClick: function () { handleJoin(createdCh); },
-                }, "填入加入提示词到输入框"))
+                  className: "mh-btn is-primary is-sm",
+                  disabled: Boolean(joiningKey),
+                  onClick: function () { handleJoin(createdCh, true); },
+                }, joiningKey === challengeKeyOf(createdCh) ? "加入中…" : "立即让本会话加入并开工"))
             : null,
         );
       }
@@ -974,9 +1024,9 @@ window.__ModuleLoader__.load({
           ),
           h("div", { className: "mh-card is-soft" },
             h("p", { className: "mh-detail-sec" }, "使用提示"),
-            h("div", { className: "mh-muted" }, "1. 本插件已原生注册 22 个 hive_* 工具，无需再手写 MCP JSON 配置。"),
-            h("div", { className: "mh-muted" }, "2. 每个 DSH 对话标签页拥有独立的 Mcp-Session-Id，多开窗口可并行解不同题目不串台。"),
-            h("div", { className: "mh-muted" }, "3. Token 仅保存在本机配置文件中，权限 0600，绝不会回传给第三方。"),
+            h("div", { className: "mh-muted" }, "1. 本插件原生注册 22 个 hive_* 工具，点击「让本会话加入」即可直连房间并自动开工。"),
+            h("div", { className: "mh-muted" }, "2. 每个 DSH 对话标签页拥有独立 Mcp-Session-Id，多开窗口并行解不同题目不串台。"),
+            h("div", { className: "mh-muted" }, "3. Token 仅保存在本机配置文件（权限 0600）。"),
           ),
         );
       }
@@ -1014,10 +1064,46 @@ window.__ModuleLoader__.load({
                   href: consoleUrl,
                   target: "_blank",
                   rel: "noreferrer",
-                }, "打开 Web 控制台")
+                }, "Web 控制台")
+              : null,
+            onRequestClose
+              ? h("button", {
+                  type: "button",
+                  className: "mh-btn is-sm",
+                  onClick: onRequestClose,
+                }, "关闭")
               : null,
           ),
         ),
+        effectiveSessionId
+          ? h(
+              "div",
+              { className: "mh-session-strip" + (binding ? " is-joined" : "") },
+              h(
+                "div",
+                { className: "mh-row" },
+                h("span", { className: "mh-mono" }, "会话 " + shortSession(effectiveSessionId)),
+                binding
+                  ? h(
+                      React.Fragment,
+                      null,
+                      h("span", { className: "mh-pill is-ok" }, "已加入：" + (binding.challengeName || binding.challengeKey)),
+                      binding.intent && binding.intent.intentId
+                        ? h("span", { className: "mh-muted mh-mono" }, "任务 " + binding.intent.intentId)
+                        : null,
+                    )
+                  : h("span", { className: "mh-muted" }, "尚未加入任何题目"),
+              ),
+              binding
+                ? h("button", {
+                    type: "button",
+                    className: "mh-btn is-danger is-sm",
+                    disabled: leaving,
+                    onClick: handleLeave,
+                  }, leaving ? "离开中…" : "离开房间")
+                : null,
+            )
+          : null,
         h(
           "nav",
           { className: "mh-nav" },
@@ -1047,6 +1133,173 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /* ---------------- 对话页顶部按钮 + 滑出抽屉 ---------------- */
+    function HiveHeaderAction(props) {
+      var sessionId = resolveSessionId(props);
+      var inputActions = props && props.inputActions ? props.inputActions : null;
+      var summary = useHiveSummary(sessionId);
+
+      var openPair = useState(false);
+      var open = openPair[0];
+      var setOpen = openPair[1];
+
+      var initTabPair = useState("board");
+      var initTab = initTabPair[0];
+      var setInitTab = initTabPair[1];
+
+      useEffect(function () {
+        function onToggle(ev) {
+          var detail = (ev && ev.detail) || {};
+          if (detail.sessionId && sessionId && detail.sessionId !== sessionId) return;
+          if (detail.tab) setInitTab(detail.tab);
+          setOpen(function (prev) { return !prev; });
+        }
+        function onKey(ev) {
+          if (ev.key === "Escape") setOpen(false);
+        }
+        window.addEventListener(DRAWER_EVENT, onToggle);
+        window.addEventListener("keydown", onKey);
+        return function () {
+          window.removeEventListener(DRAWER_EVENT, onToggle);
+          window.removeEventListener("keydown", onKey);
+        };
+      }, [sessionId]);
+
+      var status = summary ? summary.status : "unconfigured";
+      var binding = summary && summary.binding ? summary.binding : null;
+      var challenges = summary && Array.isArray(summary.challenges) ? summary.challenges : [];
+      var activeCount = challenges.filter(function (c) {
+        return c && (c.status === "active" || c.status === "pending_flag");
+      }).length;
+
+      var chipCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-info"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err";
+      var dotCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-info"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err is-pulse";
+      var chipLabel = binding
+        ? "已加入: " + (binding.challengeName || binding.challengeKey)
+        : status === "connected"
+          ? "Hive · " + activeCount + " 题"
+          : status === "unconfigured"
+            ? "Hive 未配置"
+            : status === "disabled"
+              ? "Hive 已禁用"
+              : "Hive 离线";
+
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "button",
+          {
+            type: "button",
+            className: "mh-chip " + chipCls,
+            title: "打开本会话的 Muteki Hive 协同面板",
+            onClick: function () { setOpen(true); },
+          },
+          h("span", { className: "mh-dot " + dotCls }),
+          h(HoneycombIcon, { size: 13 }),
+          h("span", null, chipLabel),
+        ),
+        open
+          ? renderPortal(
+              h(
+                "div",
+                {
+                  className: "mh-backdrop",
+                  onClick: function (ev) {
+                    if (ev.target === ev.currentTarget) setOpen(false);
+                  },
+                },
+                h(
+                  "div",
+                  { className: "mh-drawer" },
+                  h(HiveWorkbench, {
+                    sessionId: sessionId,
+                    inputActions: inputActions,
+                    inDrawer: true,
+                    initialTab: initTab,
+                    onClose: function () { setOpen(false); },
+                  }),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
+    /* ---------------- 输入框底部可点击状态胶囊 ---------------- */
+    function HiveDockBadge(props) {
+      var sessionId = resolveSessionId(props);
+      var state = useHiveSummary(sessionId);
+
+      var status = state ? state.status : "unconfigured";
+      var binding = state && state.binding ? state.binding : null;
+      var challenges = state && Array.isArray(state.challenges) ? state.challenges : [];
+      var activeCount = challenges.filter(function (c) {
+        return c && (c.status === "active" || c.status === "pending_flag");
+      }).length;
+      var chipCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-ok"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err";
+      var dotCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-ok"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err is-pulse";
+      var label = binding
+        ? "本会话已加入「" + (binding.challengeName || binding.challengeKey) + "」· 管理"
+        : status === "connected"
+          ? "Hive 在线 · " + activeCount + " 题活跃 · 点击打开题板"
+          : status === "unconfigured"
+            ? "Hive 未配置 · 点击设置"
+            : status === "disabled"
+              ? "Hive 已禁用 · 点击开启"
+              : "Hive 离线 · 点击查看";
+
+      return h(
+        "div",
+        { className: "mh-dock-wrap" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "mh-dock " + chipCls,
+            title: "点击展开 Muteki Hive 协同面板",
+            onClick: function () {
+              emitToggleDrawer(sessionId, status === "unconfigured" ? "settings" : "board");
+            },
+          },
+          h("span", { className: "mh-dot " + dotCls }),
+          h("span", null, label),
+        ),
+      );
+    }
+
     function apply(ctx) {
       if (typeof ctx.effect === "function") {
         ctx.effect(function () { return installStyles(); }, "dsh-muteki-hive: styles");
@@ -1054,16 +1307,31 @@ window.__ModuleLoader__.load({
         installStyles();
       }
 
+      // 1. 对话页顶部按钮 + 滑出抽屉（直接绑定当前会话）
+      try {
+        ctx.slots.inject("conversation.session.header.actions", function () {
+          return ctx.slots.register({
+            name: "conversation.session.header.actions",
+            id: "muteki-hive-header",
+            order: 20,
+            inject: function (sid) { return { sessionId: sid }; },
+          }, HiveHeaderAction);
+        });
+      } catch (e) {}
+
+      // 2. 输入框底部可点击胶囊
       try {
         ctx.slots.inject("conversation.input.dock", function () {
           return ctx.slots.register({
             name: "conversation.input.dock",
             id: "muteki-hive-dock",
             order: 35,
+            inject: function (sid) { return { sessionId: sid }; },
           }, HiveDockBadge);
         });
       } catch (e) {}
 
+      // 3. 会话内完整标签页工作台
       try {
         ctx.slots.inject("conversation.view", function () {
           return ctx.slots.register({
@@ -1075,6 +1343,7 @@ window.__ModuleLoader__.load({
         });
       } catch (e) {}
 
+      // 4. 侧栏蜂巢图标全局工作台
       try {
         ctx.slots.inject("sidebar.panellist", function () {
           return ctx.slots.register({

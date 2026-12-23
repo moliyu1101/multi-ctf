@@ -22,7 +22,7 @@ export function buildHiveSystemPrompt(cfg) {
     "",
     "## 标准 6 步协同闭环",
     "1. 发现/发布：hive_list_challenges(status=\"active\") 查看活跃题；新题用 hive_publish_challenge 发布。",
-    "2. 加入房间：hive_join(challenge_key, auto_claim=true) 自动绑定当前会话独立 Mcp-Session-Id（插件自动填 engine=\"dsh\"）。",
+    "2. 加入房间：hive_join(challenge_key, auto_claim=true) 自动绑定当前会话独立 Mcp-Session-Id（插件自动填 engine=\"dsh\"）。如果用户消息已说明本会话由 DSH 插件自动加入房间，则不要重复调用 hive_join，直接调 hive_context() 并从已领取的任务开始解题。",
     "3. 弹性领题与掉线接力：完成上一任务后调 hive_next_task()；若 reclaim_count > 0，先读 intent.relay_handoff 接着上一任进度推进，不要从头开始。队列空时调 hive_orchestrate。",
     "4. 心跳与增量同步：每 4-5 分钟调一次 hive_progress(summary, next_step) 保活并同步进度；每次调用后检查返回里的 whats_new（尤其靶机换地址 challenge_updated）。",
     "5. 沉淀证据链：有可验证突破立刻 hive_submit_fact(title, content, evidence_artifact?, enables?)；填写 enables 会自动派生高优跟进任务供队友接力。排除方向立刻 hive_mark_deadend；完成任务调 hive_complete_intent。",
