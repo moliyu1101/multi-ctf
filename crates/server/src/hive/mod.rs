@@ -20,6 +20,7 @@ pub mod gateway;
 pub mod mcp;
 pub mod ops;
 pub mod orchestrator;
+pub mod settings;
 pub mod tokens;
 
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub const COLL_ARTIFACTS: &str = "hive_artifacts";
 pub const COLL_ATTACHMENTS: &str = "hive_attachments";
 pub const COLL_SESSIONS: &str = "hive_sessions";
 pub const COLL_INTENT_META: &str = "hive_intent_meta";
+pub const COLL_SETTINGS: &str = "hive_settings";
 pub const COLL_TOKENS: &str = "hive_tokens";
 pub const COLL_INGRESS_RECEIPTS: &str = "hive_ingress_receipts";
 
@@ -79,6 +81,13 @@ pub fn offline_secs() -> f64 {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 15.0)
         .unwrap_or(DEFAULT_OFFLINE_SECS)
+}
+
+/// Live offline timeout honoring hot-updated SQLite planner settings.
+pub fn offline_secs_for(state: &AppState) -> f64 {
+    settings::load_planner(state)
+        .map(|cfg| cfg.offline_secs.clamp(15.0, 3600.0))
+        .unwrap_or_else(offline_secs)
 }
 
 /// Process-local Hive runtime: SSE event fan-out, lease critical section, and watchdog guard.
@@ -349,10 +358,21 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/api/hive/v1/tokens/{id}/revoke", post(gateway::revoke_token))
         .route(
+            "/api/hive/v1/settings/planner",
+            get(gateway::get_planner_settings).post(gateway::save_planner_settings),
+        )
+        .route(
+            "/api/hive/v1/settings/planner/test",
+            post(gateway::test_planner_settings),
+        )
+        .route(
             "/api/hive/v1/challenges",
             get(gateway::list_challenges).post(gateway::publish_challenge),
         )
-        .route("/api/hive/v1/challenges/{key}", get(gateway::get_challenge))
+        .route(
+            "/api/hive/v1/challenges/{key}",
+            get(gateway::get_challenge).delete(gateway::delete_challenge),
+        )
         .route(
             "/api/hive/v1/challenges/{key}/update",
             post(gateway::update_challenge),

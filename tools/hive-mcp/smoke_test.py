@@ -234,6 +234,12 @@ def main() -> int:
         status, orch, _ = http_json("POST", f"/api/hive/v1/runs/{run_id}/orchestrate", token_a, {"hint": "double check backups"})
         check("REST orchestrate endpoint", status == 200 and orch.get("ok") is True, str(orch)[:200])
 
+        # --- planner settings endpoint (masked view) ---
+        st_ps, ps_body, _ = http_json("GET", "/api/hive/v1/settings/planner", ADMIN)
+        check("GET planner settings masked",
+              st_ps == 200 and ps_body.get("ok") is True and "api_key" not in (ps_body.get("settings") or {}),
+              str(ps_body)[:200])
+
         # --- scheduler state endpoint ---
         status, sch, _ = http_json("GET", f"/api/hive/v1/runs/{run_id}/scheduler", token_a)
         check("REST scheduler endpoint", status == 200 and sch.get("ok") is True, str(sch)[:200])
@@ -241,6 +247,7 @@ def main() -> int:
         call(token_a, "hive_leave", {"handoff": "done"}, session_id=sess_a)
         call(token_b, "hive_leave", {"handoff": "done"}, session_id=sess_b)
     finally:
+        http_json("DELETE", f"/api/hive/v1/challenges/{key}", ADMIN)
         for tid in created_ids:
             http_json("POST", f"/api/hive/v1/tokens/{tid}/revoke", ADMIN)
     print(f"\n{PASSED} passed, {len(FAILURES)} failed")

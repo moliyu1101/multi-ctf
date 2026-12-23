@@ -113,6 +113,46 @@ pub async fn revoke_token(
 }
 
 // ---------------------------------------------------------------------------
+// Dynamic LLM planner settings
+// ---------------------------------------------------------------------------
+
+pub async fn get_planner_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    auth.require("admin")?;
+    Ok(Json(settings::public_view(&state)))
+}
+
+pub async fn save_planner_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(settings::save_planner(&state, &auth, &body)?))
+}
+
+pub async fn test_planner_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(settings::test_planner(state, auth, body).await?))
+}
+
+pub async fn delete_challenge(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::delete_challenge(&state, &auth, &key)?))
+}
+
+// ---------------------------------------------------------------------------
 // Challenges / updates / attachments
 // ---------------------------------------------------------------------------
 

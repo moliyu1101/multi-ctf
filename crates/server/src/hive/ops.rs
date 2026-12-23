@@ -210,7 +210,7 @@ pub fn participant_is_online(doc: &Value, now: f64) -> bool {
     doc["status"].as_str() == Some("active")
         && doc["last_seen"]
             .as_f64()
-            .is_some_and(|seen| now - seen <= offline_secs().max(PARTICIPANT_TTL_SECS.min(offline_secs())))
+            .is_some_and(|seen| now - seen <= PARTICIPANT_TTL_SECS)
 }
 
 fn participant_public(doc: &Value, now: f64) -> Value {
@@ -742,8 +742,20 @@ pub fn publish_challenge(
         .unwrap_or("flag{...}")
         .to_owned();
     let expected_flags = arg_f64(args, "expected_flags").unwrap_or(1.0).max(1.0) as u64;
+    let max_participants = arg_f64(args, "max_participants")
+        .map(|v| (v as usize).clamp(1, 32))
+        .unwrap_or(MAX_PARTICIPANTS_PER_RUN);
     let auto_solve_on_flag = arg_bool(args, "auto_solve_on_flag").unwrap_or(false);
-    let auto_orchestrate = arg_bool(args, "auto_orchestrate").unwrap_or(true);
+    let orchestrate_hint = arg_string(args, "orchestrate_hint");
+    let orchestrate_mode = arg_str(args, "orchestrate_mode")
+        .map(|m| m.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if arg_bool(args, "auto_orchestrate").unwrap_or(true) {
+                "auto".to_owned()
+            } else {
+                "none".to_owned()
+            }
+        });
     let challenge_key = challenge_key_for(&name, &description, arg_str(args, "challenge_key"));
 
     // One challenge -> one active Run: publishing again returns the live Run.
@@ -833,6 +845,9 @@ pub fn publish_challenge(
         "target": target,
         "flag_format": flag_format,
         "expected_flags": expected_flags,
+        "max_participants": max_participants,
+        "orchestrate_mode": orchestrate_mode,
+        "orchestrate_hint": orchestrate_hint,
         "auto_solve_on_flag": auto_solve_on_flag,
         "status": "active",
         "created_at": now,
@@ -866,20 +881,92 @@ pub fn publish_challenge(
         }),
     );
 
-    let planned = if auto_orchestrate {
-        orchestrator::auto_orchestrate_initial(state, &challenge, &run_id)
-    } else {
-        Vec::new()
+    let planned = match orchestrate_mode.as_str() {
+        "none" | "manual" => Vec::new(),
+        "llm" => Vec::new(),
+        _ => orchestrator::auto_orchestrate_initial(state, &challenge, &run_id),
     };
+    let (planner_cfg, _) = settings::effective_planner(state);
+    let llm_dispatched = matches!(orchestrate_mode.as_str(), "auto" | "llm")
+        && settings::is_planner_ready(&planner_cfg)
+        && (orchestrate_mode == "llm" || planner_cfg.auto_orchestrate_on_publish);
+    if llm_dispatched {
+        orchestrator::spawn_async_llm_orchestrate(
+            state.clone(),
+            run_id.clone(),
+            orchestrate_hint.clone(),
+            "publish",
+        );
+    }
 
     let mut out = challenge;
     out["created"] = json!(true);
     out["orchestrated_intents"] = json!(planned);
+    out["llm_orchestrate_scheduled"] = json!(llm_dispatched);
     out["message"] = json!(format!(
-        "published: challenge_key={challenge_key} run_id={run_id} (auto-orchestrated {} tasks); teammates can call hive_list_challenges and hive_join",
+        "published: challenge_key={challenge_key} run_id={run_id} (playbook={} tasks, llm_async={llm_dispatched}); teammates can call hive_list_challenges and hive_join",
         planned.len()
     ));
     Ok(out)
+}
+
+/// Delete a challenge and clean up its Hive index, leases, participants, attachments and meta.
+pub fn delete_challenge(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    challenge_key: &str,
+) -> Result<Value, HiveError> {
+    auth.require("admin")?;
+    let challenge = get_challenge(state, challenge_key)?;
+    let run_id = challenge["run_id"].as_str().unwrap_or("").to_owned();
+    {
+        let _guard = state.hive.lock_leases();
+        for lease in state.store.list(COLL_LEASES).unwrap_or_default() {
+            if lease["run_id"].as_str() == Some(run_id.as_str()) {
+                let iid = lease["intent_id"].as_str().unwrap_or("");
+                let _ = state.store.delete(COLL_LEASES, &lease_key(&run_id, iid));
+            }
+        }
+    }
+    for p in participants_of_run(state, &run_id) {
+        if let Some(wid) = p["worker_id"].as_str() {
+            let _ = state.store.delete(COLL_PARTICIPANTS, wid);
+        }
+    }
+    for m in state.store.list(COLL_INTENT_META).unwrap_or_default() {
+        if m["run_id"].as_str() == Some(run_id.as_str())
+            && let Some(iid) = m["intent_id"].as_str()
+        {
+            let _ = state
+                .store
+                .delete(COLL_INTENT_META, &orchestrator::meta_key(&run_id, iid));
+        }
+    }
+    for a in state.store.list(COLL_ATTACHMENTS).unwrap_or_default() {
+        if a["run_id"].as_str() == Some(run_id.as_str()) {
+            if let Some(path) = a["path"].as_str() {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(aid) = a["att_id"].as_str() {
+                let _ = state.store.delete(COLL_ATTACHMENTS, aid);
+            }
+        }
+    }
+    let _ = state.store.delete(COLL_CHALLENGES, challenge_key);
+    let _ = state.store.delete(COLL_RUN_INDEX, &run_id);
+    if let Ok(Some(mut run)) = state.store.get("runs", &run_id) {
+        run["running"] = json!(false);
+        run["finished"] = json!(true);
+        run["status"] = json!("deleted");
+        run["deleted_at"] = json!(now_secs());
+        let _ = state.store.put("runs", &run_id, &run);
+    }
+    Ok(json!({
+        "ok": true,
+        "deleted": true,
+        "challenge_key": challenge_key,
+        "run_id": run_id,
+    }))
 }
 
 /// Update dynamic target, append an official hint, edit description/format, or toggle status.
@@ -1306,15 +1393,19 @@ pub fn join(state: &Arc<AppState>, auth: &HiveAuth, args: &Value) -> Result<Valu
             (wid, doc, true)
         }
         None => {
+            let max_allowed = challenge["max_participants"]
+                .as_u64()
+                .map(|v| (v as usize).clamp(1, 32))
+                .unwrap_or(MAX_PARTICIPANTS_PER_RUN);
             let online_count = participants_of_run(state, &run_id)
                 .iter()
                 .filter(|p| participant_is_online(p, now))
                 .count();
-            if online_count >= MAX_PARTICIPANTS_PER_RUN {
+            if online_count >= max_allowed {
                 return Err(HiveError::conflict(
                     "hive.run_full",
                     format!(
-                        "run {run_id} already has {online_count} online workers (max {MAX_PARTICIPANTS_PER_RUN})"
+                        "run {run_id} already has {online_count} online workers (max {max_allowed})"
                     ),
                 ));
             }
@@ -2679,7 +2770,18 @@ pub fn submit_fact(
 
     // Derive a high-priority follow-up task automatically when `enables` declares a breakthrough.
     let spawned_followup = if !enables.is_empty() {
-        orchestrator::on_fact_breakthrough(state, &run_id, &worker_id, fact_seq, &title, &enables)
+        let item =
+            orchestrator::on_fact_breakthrough(state, &run_id, &worker_id, fact_seq, &title, &enables);
+        let (planner_cfg, _) = settings::effective_planner(state);
+        if settings::is_planner_ready(&planner_cfg) && planner_cfg.auto_replan_on_breakthrough {
+            orchestrator::spawn_async_llm_orchestrate(
+                state.clone(),
+                run_id.clone(),
+                format!("刚出现突破事实「{title}」，解锁能力：{enables}"),
+                "breakthrough",
+            );
+        }
+        item
     } else {
         None
     };

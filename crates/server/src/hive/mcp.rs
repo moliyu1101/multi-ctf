@@ -249,8 +249,11 @@ pub fn tool_defs() -> Vec<Value> {
                 "target": {"type": "string", "description": "目标地址，如 http://1.2.3.4:8080 或 host:port（可选）"},
                 "flag_format": {"type": "string", "description": "flag 格式，如 flag{...}（可选）"},
                 "expected_flags": {"type": "integer", "description": "需要多少个 flag（默认 1）"},
+                "max_participants": {"type": "integer", "description": "最大在线子蜂数（默认 12，范围 1..32）"},
+                "orchestrate_mode": {"type": "string", "enum": ["auto", "playbook", "llm", "none"], "description": "编排模式：auto(Playbook+LLM)、playbook、llm、none（默认 auto）"},
+                "orchestrate_hint": {"type": "string", "description": "给编排器的初始方向提示（可选）"},
                 "auto_solve_on_flag": {"type": "boolean", "description": "交 flag 是否直接锁题 solved（默认 false，建议走两段式候选确认防假 flag 锁题）"},
-                "auto_orchestrate": {"type": "boolean", "description": "发布后是否立即按类别与关键词自动拆解任务 DAG（默认 true）"},
+                "auto_orchestrate": {"type": "boolean", "description": "发布后是否立即按类别与关键词自动拆解任务 DAG（默认 true，向后兼容）"},
                 "challenge_key": {"type": "string", "description": "自定义全队唯一标识（默认 sha256(名称+描述)）"}
             }), &["name", "description"]),
         }),
@@ -311,10 +314,11 @@ pub fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "hive_orchestrate",
-            "description": "触发自动编排补队列：若服务器配置了 LLM Planner 则结合黑板状态动态规划新任务，否则使用内置领域启发式规则补充未覆盖方向。",
+            "description": "触发自动编排补队列：若平台配置了 LLM Planner（可在 /hive 控制台设置多供应商模型）则结合黑板状态动态规划新任务，否则使用内置领域启发式规则补充未覆盖方向。",
             "inputSchema": schema(json!({
                 "challenge_key": {"type": "string", "description": "题目 key（已 join 可省略）"},
-                "hint": {"type": "string", "description": "给编排器的方向提示（可选）"}
+                "hint": {"type": "string", "description": "给编排器的方向提示（可选）"},
+                "model": {"type": "string", "description": "临时指定模型名覆盖全局默认（可选）"}
             }), &[]),
         }),
         json!({

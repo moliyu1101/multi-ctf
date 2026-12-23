@@ -412,3 +412,82 @@ fn mcp_catalogue_exposes_all_22_tools() {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
 }
+
+#[test]
+fn planner_settings_persist_mask_and_extract_json() {
+    let (_dir, state) = test_state();
+    let (admin, _) = issue_auth(&state, "admin", &["admin"]);
+    let (member, _) = issue_auth(&state, "bob", &["publish", "join", "submit", "read"]);
+
+    // Non-admin cannot modify planner settings.
+    let denied = settings::save_planner(&state, &member, &json!({"enabled": true}));
+    assert_eq!(denied.unwrap_err().code, "hive.forbidden");
+
+    // Save config with secret key & custom offline timeout.
+    let saved = settings::save_planner(
+        &state,
+        &admin,
+        &json!({
+            "enabled": true,
+            "provider": "deepseek",
+            "api_format": "openai",
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-reasoner",
+            "api_key": "sk-1234567890abcdef",
+            "offline_secs": 120,
+        }),
+    )
+    .unwrap();
+    assert_eq!(saved["ready"], true);
+    assert_eq!(saved["settings"]["has_api_key"], true);
+    assert_eq!(saved["settings"]["api_key_masked"], "sk-1***cdef");
+    assert!(saved["settings"].get("api_key").is_none(), "plaintext key must never leak");
+    assert_eq!(offline_secs_for(&state), 120.0);
+
+    // Updating another field with blank api_key preserves the stored secret.
+    settings::save_planner(&state, &admin, &json!({"model": "deepseek-chat", "api_key": ""})).unwrap();
+    let (eff, src) = settings::effective_planner(&state);
+    assert_eq!(src, "store");
+    assert_eq!(eff.api_key, "sk-1234567890abcdef");
+    assert_eq!(eff.model, "deepseek-chat");
+
+    // Extract JSON array from reasoning model <think>...</think> + markdown fences.
+    let raw = "<think>let me analyze this carefully...</think>\n```json\n[{\"goal\":\"check jwt\",\"priority\":\"high\"}]\n```";
+    let parsed = settings::extract_json_array(raw).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0]["goal"], "check jwt");
+}
+
+#[test]
+fn publish_options_max_participants_and_delete_challenge() {
+    let (_dir, state) = test_state();
+    let (admin, _) = issue_auth(&state, "admin", &["admin"]);
+    let (a, _) = issue_auth(&state, "alice", &[]);
+    let (b, _) = issue_auth(&state, "bob", &[]);
+
+    let pub_res = ops::publish_challenge(
+        &state,
+        &admin,
+        &json!({
+            "name": "Limited Room",
+            "description": "Only 1 concurrent worker allowed.",
+            "category": "misc",
+            "challenge_key": "manual:limited",
+            "orchestrate_mode": "none",
+            "max_participants": 1,
+        }),
+    )
+    .unwrap();
+    assert_eq!(pub_res["orchestrated_intents"].as_array().unwrap().len(), 0);
+    assert_eq!(pub_res["max_participants"], 1);
+
+    ops::join(&state, &a, &json!({"challenge_key": "manual:limited"})).unwrap();
+    let full = ops::join(&state, &b, &json!({"challenge_key": "manual:limited"}));
+    assert_eq!(full.unwrap_err().code, "hive.run_full");
+
+    // Member cannot delete; admin can.
+    assert_eq!(ops::delete_challenge(&state, &a, "manual:limited").unwrap_err().code, "hive.forbidden");
+    let del = ops::delete_challenge(&state, &admin, "manual:limited").unwrap();
+    assert_eq!(del["deleted"], true);
+    assert!(ops::get_challenge(&state, "manual:limited").is_err());
+}
