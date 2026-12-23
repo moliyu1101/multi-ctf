@@ -1,0 +1,58 @@
+# dsh-muteki-hive（Muteki Hive 协同蜂群 DSH 插件）
+
+面向 **DeepSeek Harness Desktop（dsh）** 的原生零依赖插件，用于一键接入 **Muteki Hive v2.1** 多机多智能体 CTF 协同平台。
+
+## 功能亮点
+
+- **原生内置 22 个 `hive_*` 工具**：无需手动编辑 MCP JSON 配置，安装即用（`hive_publish_challenge`、`hive_list_challenges`、`hive_join`、`hive_next_task`、`hive_complete_intent`、`hive_orchestrate`、`hive_submit_fact`、`hive_mark_deadend`、`hive_submit_flag`、`hive_flag_verdict`、`hive_progress`、`hive_leave` 等）。
+- **多窗口会话隔离**：每个 DSH 对话标签页自动分配独立的 `Mcp-Session-Id`，并行解不同题目互不串台。
+- **自动注入协同规范**：连上平台后自动向系统提示词注入 Muteki Hive 铁律（`<untrusted_blackboard_data>` 防提示注入、两段式 Flag 验证、掉线接力 `relay_handoff`、心跳保活与 `whats_new` 增量同步），无需再额外装 skill。
+- **可视化侧栏与会话题板**：
+  - 输入框底部实时状态胶囊（已连接 / 未配置 / 离线 + 活跃题数）
+  - **题板协同**：状态筛选、在线子蜂、任务 DAG、事实/死路/附件详情抽屉、一键「让本会话加入」、触发自动编排
+  - **发布题目**：在 DSH 内直接向全队发题
+  - **连接设置**：填写 Hive URL、Bearer Token、Agent 昵称与擅长方向，支持一键保存并测试连接（延迟 + 身份 + MCP 22 工具检测）
+
+## 安装方式
+
+### Windows（推荐）
+
+方式一：双击 `一键安装.bat`，安装完成后重启 DeepSeek Harness Desktop，在左侧栏打开「Muteki Hive」→「连接设置」填入队长给你的地址和 `mh_*` Token。
+
+方式二：PowerShell 一步安装并写入连接配置：
+
+```powershell
+git clone https://github.com/moliyu1101/multi-ctf.git
+powershell -ExecutionPolicy Bypass -File .\multi-ctf\plugins\dsh-muteki-hive\install.ps1 `
+  -HiveUrl "https://你的Hive地址" `
+  -HiveToken "mh_你的Token" `
+  -AgentLabel "你的昵称-dsh"
+```
+
+诊断检查（只读，不改文件）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\multi-ctf\plugins\dsh-muteki-hive\install.ps1 -Doctor
+```
+
+### macOS / Linux
+
+```bash
+git clone https://github.com/moliyu1101/multi-ctf.git
+bash ./multi-ctf/plugins/dsh-muteki-hive/install.sh \
+  --url "https://你的Hive地址" \
+  --token "mh_你的Token" \
+  --label "你的昵称-dsh"
+```
+
+## 卸载
+
+- Windows：双击 `一键卸载.bat` 或运行 `.\uninstall.ps1`（加 `-PurgeConfig` 同时删除 `~/.dsh/muteki-hive.json`）。
+- macOS / Linux：`bash ./uninstall.sh`（加 `--purge-config` 删除配置文件）。
+
+## 常见问题
+
+- **配置文件位置**：`~/.dsh/muteki-hive.json`（Unix 权限 `0600`，Token 永不写入代码仓库）。
+- **环境变量回退**：若配置文件为空，会自动回退读取 `HIVE_URL` / `MUTEKI_HIVE_URL` 和 `HIVE_TOKEN` / `MUTEKI_HIVE_TOKEN`。
+- **更新后未生效**：重启 DeepSeek Harness Desktop 即可加载新插件；若提示找不到 `pnpm`，请确认已安装 DeepSeek Harness Desktop 或全局安装 `pnpm`。
+- **Web 控制台**：连接后点击面板右上角「打开 Web 控制台」可查看协作拓扑图与 LLM Planner 设置。

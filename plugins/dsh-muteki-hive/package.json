@@ -1,0 +1,66 @@
+{
+  "name": "dsh-muteki-hive",
+  "version": "2.1.0",
+  "description": "Muteki Hive 协同蜂群插件（DeepSeek Harness Desktop）：内置 22 个 hive_* 协同工具、多会话 Mcp-Session-Id 隔离、自动注入协同规范提示词、侧栏/会话题板与发布工作台。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib",
+    "README.md",
+    "install.ps1",
+    "uninstall.ps1",
+    "install.sh",
+    "uninstall.sh",
+    "一键安装.bat",
+    "一键卸载.bat"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "ctf",
+    "muteki-hive",
+    "multi-agent",
+    "mcp"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/moliyu1101/multi-ctf.git"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "id": "dsh-muteki-hive",
+    "name": "Muteki Hive 协同蜂群",
+    "version": "2.1.0",
+    "repo": "https://github.com/moliyu1101/multi-ctf",
+    "permissions": [
+      "network",
+      "tools",
+      "systemPrompt",
+      "webServer"
+    ],
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/hive-client.js && node --check lib/tools.js && node --check lib/prompt.js && node --check lib/web-routes.js"
+  }
+}
