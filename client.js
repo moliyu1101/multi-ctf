@@ -433,6 +433,39 @@ window.__ModuleLoader__.load({
       var apBusy = apBusyPair[0];
       var setApBusy = apBusyPair[1];
 
+      // Complete reasoning log export modal state
+      var expOpenPair = useState(false);
+      var expOpen = expOpenPair[0];
+      var setExpOpen = expOpenPair[1];
+
+      var expChPair = useState(null);
+      var expChallenge = expChPair[0];
+      var setExpChallenge = expChPair[1];
+
+      var expSidPair = useState("");
+      var expSessionId = expSidPair[0];
+      var setExpSessionId = expSidPair[1];
+
+      var expSessListPair = useState([]);
+      var expSessions = expSessListPair[0];
+      var setExpSessions = expSessListPair[1];
+
+      var expIncSubPair = useState(true);
+      var expIncSub = expIncSubPair[0];
+      var setExpIncSub = expIncSubPair[1];
+
+      var expIncSysPair = useState(true);
+      var expIncSys = expIncSysPair[0];
+      var setExpIncSys = expIncSysPair[1];
+
+      var expBusyPair = useState(false);
+      var expBusy = expBusyPair[0];
+      var setExpBusy = expBusyPair[1];
+
+      var expResultPair = useState(null);
+      var expResult = expResultPair[0];
+      var setExpResult = expResultPair[1];
+
       var startingPair = useState("");
       var startingKey = startingPair[0];
       var setStartingKey = startingPair[1];
@@ -975,10 +1008,32 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function handleExportDownload(format, ch) {
+      function openExportModal(ch) {
+        setExpChallenge(ch || null);
+        setExpSessionId(effectiveSessionId || "");
+        setExpResult(null);
+        setExpOpen(true);
+        apiGet("local-sessions?limit=60").then(function (res) {
+          if (res && res.ok && Array.isArray(res.sessions)) {
+            setExpSessions(res.sessions);
+            if (!effectiveSessionId && res.sessions.length > 0) {
+              setExpSessionId(res.sessions[0].sessionId || "");
+            }
+          }
+        });
+      }
+
+      function handleExportDownload(format, ch, opts) {
+        var o = opts || {};
+        var sid = o.sessionId !== undefined ? o.sessionId : effectiveSessionId;
+        var incSub = o.includeSubagents !== undefined ? o.includeSubagents : true;
+        var incSys = o.includeSystem !== undefined ? o.includeSystem : true;
+        var fmt = format || "md";
         var qs = [];
-        qs.push("format=" + encodeURIComponent(format || "md"));
-        if (effectiveSessionId) qs.push("sessionId=" + encodeURIComponent(effectiveSessionId));
+        qs.push("format=" + encodeURIComponent(fmt));
+        qs.push("includeSubagents=" + (incSub ? "1" : "0"));
+        qs.push("includeSystem=" + (incSys ? "1" : "0"));
+        if (sid) qs.push("sessionId=" + encodeURIComponent(sid));
         if (ch && ch.run_id) qs.push("runId=" + encodeURIComponent(ch.run_id));
         if (ch && challengeKeyOf(ch)) qs.push("challengeKey=" + encodeURIComponent(challengeKeyOf(ch)));
         var url = API_BASE + "/export?" + qs.join("&");
@@ -989,33 +1044,51 @@ window.__ModuleLoader__.load({
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        notify("正在导出证据 (" + (format === "json" ? "JSON" : "Markdown") + ")…", false);
+        var label = fmt === "jsonl" ? "完整推理日志 JSONL" : fmt === "json" ? "JSON 归档" : "完整报告 Markdown";
+        notify("正在导出" + label + "…", false);
       }
 
-      function handleUploadTranscript(ch) {
+      function handleUploadTranscript(ch, opts) {
+        var o = opts || {};
+        var sid = o.sessionId !== undefined ? o.sessionId : effectiveSessionId;
+        setExpBusy(true);
         apiPost("upload-transcript", {
-          sessionId: effectiveSessionId,
+          sessionId: sid,
           runId: (ch && ch.run_id) || (binding && binding.runId) || "",
           challengeKey: (ch && challengeKeyOf(ch)) || (binding && binding.challengeKey) || "",
+          includeSubagents: o.includeSubagents !== undefined ? o.includeSubagents : true,
+          includeSystem: o.includeSystem !== undefined ? o.includeSystem : true,
         }).then(function (res) {
+          setExpBusy(false);
           if (res && res.ok) {
-            notify("已同步对话到网页端：" + res.filename + " (" + res.eventCount + " 条)", false);
+            setExpResult(res);
+            var extra = "（" + (res.reasoningBlocks || 0) + " 推理块 / " + (res.subagentCount || 0) + " 子智能体 / " + (res.totalTokens || 0) + " tokens）";
+            notify("已同步 .md + .jsonl 到网页端 " + extra, false);
             if (ch && expandedKey === challengeKeyOf(ch)) loadDetail(ch);
           } else {
-            notify((res && res.error) || "同步对话失败", true);
+            notify((res && res.error) || "同步推理日志失败", true);
           }
         });
       }
 
-      function handleExportSave(format, ch) {
+      function handleExportSave(format, ch, opts) {
+        var o = opts || {};
+        var sid = o.sessionId !== undefined ? o.sessionId : effectiveSessionId;
+        setExpBusy(true);
         apiPost("export-save", {
           format: format || "md",
-          sessionId: effectiveSessionId,
+          bundle: format === "all",
+          sessionId: sid,
           runId: (ch && ch.run_id) || (binding && binding.runId) || "",
           challengeKey: (ch && challengeKeyOf(ch)) || (binding && binding.challengeKey) || "",
+          includeSubagents: o.includeSubagents !== undefined ? o.includeSubagents : true,
+          includeSystem: o.includeSystem !== undefined ? o.includeSystem : true,
         }).then(function (res) {
+          setExpBusy(false);
           if (res && res.ok) {
-            notify("已保存证据到：" + res.path + " (" + res.eventCount + " 条)", false);
+            setExpResult(res);
+            var dest = res.mode === "bundle" ? res.dir : res.path;
+            notify("已保存至：" + dest + "（" + (res.reasoningBlocks || 0) + " 推理块）", false);
           } else {
             notify((res && res.error) || "保存证据失败", true);
           }
@@ -1358,19 +1431,15 @@ window.__ModuleLoader__.load({
             }, backupBusyKey === challengeKeyOf(ch) ? "备份中…" : "☁️ 备份到 CCB"),
             h("button", {
               type: "button",
+              className: "mh-btn is-sm is-primary",
+              onClick: function () { openExportModal(ch); },
+            }, "📦 导出推理日志"),
+            h("button", {
+              type: "button",
               className: "mh-btn is-sm",
+              disabled: expBusy,
               onClick: function () { handleUploadTranscript(ch); },
-            }, "☁️ 同步对话"),
-            h("button", {
-              type: "button",
-              className: "mh-btn is-sm",
-              onClick: function () { handleExportDownload("md", ch); },
-            }, "导出证据 .md"),
-            h("button", {
-              type: "button",
-              className: "mh-btn is-sm",
-              onClick: function () { handleExportDownload("json", ch); },
-            }, "JSON"),
+            }, "☁️ 同步日志"),
             isAdmin
               ? h("button", {
                   type: "button",
@@ -1471,7 +1540,7 @@ window.__ModuleLoader__.load({
             for (var ai = 0; ai < attachments.length; ai++) {
               var aItem = attachments[ai];
               var aName = String((aItem && (aItem.filename || aItem.name)) || "");
-              if (/^transcript-.*\.(md|txt)$/i.test(aName)) trAtts.push(aItem);
+              if (/^(transcript-.*\.(md|txt)|reasoning-log-.*\.(jsonl|json))$/i.test(aName)) trAtts.push(aItem);
               else chalAtts.push(aItem);
             }
             var ckNow = challengeKeyOf(ch);
@@ -1513,13 +1582,14 @@ window.__ModuleLoader__.load({
                   : h("div", { className: "mh-muted" }, "暂无题目附件，可点右上角「➕ 上传附件」")),
               trAtts.length > 0
                 ? h("div", null,
-                    h("p", { className: "mh-detail-sec" }, "终端对话证据（" + trAtts.length + "）"),
+                    h("p", { className: "mh-detail-sec" }, "终端推理日志 / 证据（" + trAtts.length + "）"),
                     trAtts.map(function (a, i) {
                       var aId = String(a.id || a.attachment_id || "");
                       var aName = String(a.filename || a.name || "transcript.md");
+                      var icon = /\.jsonl$/i.test(aName) ? "🧠 " : "📄 ";
                       var dlHref = API_BASE + "/download-attachment?challengeKey=" + encodeURIComponent(ckNow) + "&attId=" + encodeURIComponent(aId) + "&filename=" + encodeURIComponent(aName);
                       return h("div", { key: i, className: "mh-list-item mh-between" },
-                        h("span", { className: "mh-mono" }, "📄 " + aName),
+                        h("span", { className: "mh-mono" }, icon + aName + (a.size ? " (" + a.size + " B)" : "")),
                         h("a", { className: "mh-btn is-sm", href: dlHref, download: aName }, "下载"));
                     }))
                 : null,
@@ -1946,22 +2016,22 @@ window.__ModuleLoader__.load({
                   ? h("button", {
                       type: "button",
                       className: "mh-btn is-sm",
-                      title: "将本会话完整对话上传到网页端「导出证据」汇总",
+                      title: "将本会话完整 .md + .jsonl 推理日志上传到网页端汇总",
                       onClick: function () { handleUploadTranscript({ run_id: binding.runId, challenge_key: binding.challengeKey }); },
-                    }, "☁️ 同步对话")
+                    }, "☁️ 同步日志")
                   : null,
                 h("button", {
                   type: "button",
-                  className: "mh-btn is-sm",
-                  title: "下载本会话 + 黑板证据 Markdown（比赛提交）",
-                  onClick: function () { handleExportDownload("md", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
-                }, "导出 .md"),
+                  className: "mh-btn is-sm is-primary",
+                  title: "打开完整模型推理日志导出窗口（支持 JSONL / Markdown / 子智能体 / 历史会话）",
+                  onClick: function () { openExportModal(binding ? { run_id: binding.runId, challenge_key: binding.challengeKey, name: binding.challengeName } : null); },
+                }, "📦 导出推理日志"),
                 h("button", {
                   type: "button",
                   className: "mh-btn is-sm",
-                  title: "保存证据到 ~/.dsh/muteki-hive-exports/",
-                  onClick: function () { handleExportSave("md", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
-                }, "存本地"),
+                  title: "一键下载原始 JSONL 推理日志（含思考链/子智能体/SHA256）",
+                  onClick: function () { handleExportDownload("jsonl", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
+                }, ".jsonl"),
                 binding
                   ? h("button", {
                       type: "button",
@@ -2002,6 +2072,101 @@ window.__ModuleLoader__.load({
         ),
         toast
           ? h("div", { className: "mh-toast" + (toast.err ? " is-err" : "") }, toast.text)
+          : null,
+        expOpen
+          ? renderPortal(
+              h("div", {
+                className: "mh-backdrop",
+                style: { alignItems: "center", justifyContent: "center" },
+                onClick: function (ev) { if (ev.target === ev.currentTarget) setExpOpen(false); },
+              },
+                h("div", {
+                  className: "mh-card",
+                  style: { width: "min(560px, 94vw)", maxHeight: "90vh", overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,.48)", gap: "12px" },
+                },
+                  h("div", { className: "mh-between" },
+                    h("strong", { style: { fontSize: "15px" } }, "📦 导出完整模型推理日志（比赛提交）"),
+                    h("button", { type: "button", className: "mh-btn is-sm", onClick: function () { setExpOpen(false); } }, "关闭")),
+                  expChallenge
+                    ? h("div", { className: "mh-muted" }, "关联题目：" + (expChallenge.name || challengeKeyOf(expChallenge)))
+                    : null,
+                  h("div", { className: "mh-field" },
+                    h("label", { className: "mh-label" }, "选择要导出的 DSH 会话（含历史已关闭会话）"),
+                    h("select", {
+                      className: "mh-select",
+                      value: expSessionId,
+                      onChange: function (e) { setExpSessionId(e.target.value); },
+                    }, (effectiveSessionId ? [h("option", { key: "__cur", value: effectiveSessionId }, "当前会话 · " + shortSession(effectiveSessionId))] : []).concat(
+                      expSessions.filter(function (s) { return s.sessionId !== effectiveSessionId; }).map(function (s) {
+                        var tStr = s.updatedAt ? new Date(s.updatedAt).toLocaleString("zh-CN", { hour12: false }) : "";
+                        var sz = s.sizeBytes ? " · " + Math.max(1, Math.round(s.sizeBytes / 1024)) + "KB" : "";
+                        return h("option", { key: s.sessionId, value: s.sessionId }, (s.title || s.sessionId).slice(0, 32) + " (" + tStr + sz + ")");
+                      }),
+                    ))),
+                  h("div", { className: "mh-row", style: { gap: "16px" } },
+                    h("label", { className: "mh-check" },
+                      h("input", { type: "checkbox", checked: expIncSub, onChange: function (e) { setExpIncSub(e.target.checked); } }),
+                      "包含子智能体 (subagent) 完整推理日志"),
+                    h("label", { className: "mh-check" },
+                      h("input", { type: "checkbox", checked: expIncSys, onChange: function (e) { setExpIncSys(e.target.checked); } }),
+                      "包含系统提示词 (system prompt)")),
+                  h("div", { className: "mh-muted" }, "零截断完整导出：每一步模型思考链（reasoning）、工具调用与完整返回、模型/推理强度、Token 用量（in/out/cache）与 SHA256 完整性校验。"),
+                  h("div", { className: "mh-row" },
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-primary",
+                      disabled: expBusy,
+                      onClick: function () {
+                        handleExportDownload("jsonl", expChallenge, { sessionId: expSessionId, includeSubagents: expIncSub, includeSystem: expIncSys });
+                      },
+                    }, "⬇ 下载完整推理日志 (.jsonl)"),
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn",
+                      disabled: expBusy,
+                      onClick: function () {
+                        handleExportDownload("md", expChallenge, { sessionId: expSessionId, includeSubagents: expIncSub, includeSystem: expIncSys });
+                      },
+                    }, "⬇ 下载报告 (.md)"),
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn",
+                      disabled: expBusy,
+                      onClick: function () {
+                        handleExportDownload("json", expChallenge, { sessionId: expSessionId, includeSubagents: expIncSub, includeSystem: expIncSys });
+                      },
+                    }, "⬇ JSON"),
+                  ),
+                  h("div", { className: "mh-row" },
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm",
+                      disabled: expBusy,
+                      onClick: function () {
+                        handleExportSave("all", expChallenge, { sessionId: expSessionId, includeSubagents: expIncSub, includeSystem: expIncSys });
+                      },
+                    }, expBusy ? "处理中…" : "💾 一键存本地全套比赛包 (.jsonl+.md+.json+SHA256)"),
+                    expChallenge && challengeKeyOf(expChallenge)
+                      ? h("button", {
+                          type: "button",
+                          className: "mh-btn is-sm",
+                          disabled: expBusy,
+                          onClick: function () {
+                            handleUploadTranscript(expChallenge, { sessionId: expSessionId, includeSubagents: expIncSub, includeSystem: expIncSys });
+                          },
+                        }, "☁️ 同步 .md+.jsonl 到网页端")
+                      : null,
+                  ),
+                  expResult
+                    ? h("div", { className: "mh-banner is-ok mh-mono", style: { fontSize: "11.5px" } },
+                        "✓ 已导出：" + (expResult.reasoningBlocks || 0) + " 推理块 / " + (expResult.subagentCount || 0) + " 子智能体 / " + (expResult.totalTokens || 0) + " tokens" +
+                        (expResult.dir ? "\n目录：" + expResult.dir : "") +
+                        (expResult.jsonlFilename ? "\n已上传：" + expResult.filename + " + " + expResult.jsonlFilename : "") +
+                        (expResult.integrity && expResult.integrity.digest ? "\nSHA256：" + expResult.integrity.digest : ""))
+                    : null,
+                ),
+              ),
+            )
           : null,
       );
     }
