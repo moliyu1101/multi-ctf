@@ -396,6 +396,43 @@ window.__ModuleLoader__.load({
       var cbDiag = cbDiagPair[0];
       var setCbDiag = cbDiagPair[1];
 
+      // Auto-Pilot unattended mode settings state
+      var apEnabledPair = useState(false);
+      var apEnabled = apEnabledPair[0];
+      var setApEnabled = apEnabledPair[1];
+
+      var apMaxConcPair = useState(2);
+      var apMaxConc = apMaxConcPair[0];
+      var setApMaxConc = apMaxConcPair[1];
+
+      var apMaxBeesPair = useState(0);
+      var apMaxBees = apMaxBeesPair[0];
+      var setApMaxBees = apMaxBeesPair[1];
+
+      var apStrategyPair = useState("least_bees");
+      var apStrategy = apStrategyPair[0];
+      var setApStrategy = apStrategyPair[1];
+
+      var apPollPair = useState(12);
+      var apPoll = apPollPair[0];
+      var setApPoll = apPollPair[1];
+
+      var apSkipCandPair = useState(true);
+      var apSkipCand = apSkipCandPair[0];
+      var setApSkipCand = apSkipCandPair[1];
+
+      var apCatsPair = useState([]);
+      var apCats = apCatsPair[0];
+      var setApCats = apCatsPair[1];
+
+      var apQueueOpenPair = useState(false);
+      var apQueueOpen = apQueueOpenPair[0];
+      var setApQueueOpen = apQueueOpenPair[1];
+
+      var apBusyPair = useState(false);
+      var apBusy = apBusyPair[0];
+      var setApBusy = apBusyPair[1];
+
       var startingPair = useState("");
       var startingKey = startingPair[0];
       var setStartingKey = startingPair[1];
@@ -498,6 +535,15 @@ window.__ModuleLoader__.load({
                 setCbAutoSync(data.config.backup.autoSync !== false);
                 setCbUrl(data.config.backup.url || "");
                 setCbUser(data.config.backup.username || "");
+              }
+              if (data.config.autopilot) {
+                setApEnabled(Boolean(data.config.autopilot.enabled));
+                setApMaxConc(Number(data.config.autopilot.maxConcurrent || 2));
+                setApMaxBees(Number(data.config.autopilot.maxBeesPerChallenge || 0));
+                setApStrategy(data.config.autopilot.priorityStrategy || "least_bees");
+                setApPoll(Number(data.config.autopilot.pollIntervalSec || 12));
+                setApSkipCand(data.config.autopilot.skipPendingFlag !== false);
+                setApCats(Array.isArray(data.config.autopilot.categories) ? data.config.autopilot.categories : []);
               }
               setFormInited(true);
             }
@@ -758,6 +804,57 @@ window.__ModuleLoader__.load({
         });
       }
 
+      function toggleApCat(cat) {
+        setApCats(function (prev) {
+          return prev.indexOf(cat) >= 0
+            ? prev.filter(function (s) { return s !== cat; })
+            : prev.concat([cat]);
+        });
+      }
+
+      function handleApToggle(patch) {
+        setApBusy(true);
+        apiPost("autopilot/toggle", patch).then(function (res) {
+          setApBusy(false);
+          if (res && res.ok) {
+            if (res.autopilot) {
+              setApEnabled(Boolean(res.autopilot.enabled));
+              setApMaxConc(Number(res.autopilot.maxConcurrent || 2));
+            }
+            emitBindingChanged();
+            refresh(false);
+            notify(patch.enabled === false ? "已关闭无人值守自动参战" : (patch.paused === true ? "已暂停自动接新题" : "已更新无人值守设置"), false);
+          } else {
+            notify((res && res.error) || "操作失败", true);
+          }
+        });
+      }
+
+      function handleApTick() {
+        setApBusy(true);
+        apiPost("autopilot/tick", {}).then(function (res) {
+          setApBusy(false);
+          if (res && res.ok) {
+            emitBindingChanged();
+            refresh(false);
+            notify("巡检完成：" + ((res.autopilot && res.autopilot.lastAction) || "已刷新队列"), false);
+          } else {
+            notify((res && res.error) || "巡检失败", true);
+          }
+        });
+      }
+
+      function handleApQueueAction(action, challengeKey) {
+        apiPost("autopilot/queue-action", { action: action, challengeKey: challengeKey }).then(function (res) {
+          if (res && res.ok) {
+            refresh(false);
+            notify(action === "pin" ? "已插队到最前" : (action === "skip" ? "已跳过该题" : "已更新排队列表"), false);
+          } else {
+            notify((res && res.error) || "队列操作失败", true);
+          }
+        });
+      }
+
       function handleSaveConfig(clearToken) {
         setSaveBusy(true);
         var backupPatch = {
@@ -767,6 +864,15 @@ window.__ModuleLoader__.load({
           username: cbUser,
         };
         if (cbPass.trim()) backupPatch.password = cbPass;
+        var autopilotPatch = {
+          enabled: apEnabled,
+          maxConcurrent: Math.max(1, Math.min(10, Number(apMaxConc) || 2)),
+          maxBeesPerChallenge: Math.max(0, Math.min(32, Number(apMaxBees) || 0)),
+          priorityStrategy: apStrategy,
+          pollIntervalSec: Math.max(5, Math.min(120, Number(apPoll) || 12)),
+          skipPendingFlag: apSkipCand,
+          categories: apCats,
+        };
         var payload = {
           enabled: cfgEnabled,
           url: cfgUrl,
@@ -777,6 +883,7 @@ window.__ModuleLoader__.load({
           notifyOnCandidateFlag: cfgCandNotify,
           autoUploadTranscript: cfgAutoUpload,
           backup: backupPatch,
+          autopilot: autopilotPatch,
         };
         if (clearToken) payload.clearToken = true;
         else if (cfgToken.trim()) payload.token = cfgToken.trim();
@@ -943,6 +1050,21 @@ window.__ModuleLoader__.load({
       var me = (state && state.me) || null;
       var meToken = me ? (me.token || me) : null;
       var rt = (state && state.realtime) || { active: false, connected: false, channel: "idle" };
+      var ap = (state && state.autopilot) || null;
+      var apSlotMap = {};
+      var apQueuePosMap = {};
+      var apSkippedMap = {};
+      if (ap) {
+        (Array.isArray(ap.activeSlots) ? ap.activeSlots : []).forEach(function (sl) {
+          if (sl && sl.challengeKey) apSlotMap[sl.challengeKey] = sl;
+        });
+        (Array.isArray(ap.queue) ? ap.queue : []).forEach(function (qi) {
+          if (qi && qi.challenge_key) apQueuePosMap[qi.challenge_key] = qi.position;
+        });
+        (Array.isArray(ap.skipped) ? ap.skipped : []).forEach(function (sk) {
+          if (sk && sk.challenge_key) apSkippedMap[sk.challenge_key] = true;
+        });
+      }
       var notifications = (state && Array.isArray(state.notifications) ? state.notifications : []);
       var challenges = (state && Array.isArray(state.challenges) ? state.challenges : []);
       var filtered = statusFilter === "all"
@@ -971,6 +1093,133 @@ window.__ModuleLoader__.load({
           { style: { display: "flex", flexDirection: "column", gap: "10px" } },
           state && state.error
             ? h("div", { className: "mh-banner is-err" }, "连接异常：" + state.error)
+            : null,
+          ap
+            ? h("div", { className: "mh-card is-soft", style: { padding: "9px 12px", gap: "8px" } },
+                h("div", { className: "mh-between" },
+                  h("div", { className: "mh-row" },
+                    h("span", { className: "mh-dot " + (ap.enabled ? (ap.paused ? "is-warn" : "is-ok is-pulse") : "") }),
+                    h("strong", { style: { fontSize: "12.5px" } },
+                      ap.enabled
+                        ? (ap.paused
+                            ? "🤖 无人值守已暂停 · 槽位 " + (ap.activeSlots || []).length + "/" + ap.maxConcurrent
+                            : "🤖 无人值守运行中 · 槽位 " + (ap.activeSlots || []).length + "/" + ap.maxConcurrent + " · 排队 " + (ap.queue || []).length + " 题")
+                        : "🤖 无人值守未开启（挂机自动接题）"),
+                    ap.lastAction ? h("span", { className: "mh-muted" }, "· " + ap.lastAction) : null),
+                  h("div", { className: "mh-row" },
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm" + (ap.enabled ? "" : " is-primary"),
+                      disabled: apBusy,
+                      onClick: function () { handleApToggle({ enabled: !ap.enabled, paused: false }); },
+                    }, ap.enabled ? "关闭" : "开启自动参战"),
+                    ap.enabled
+                      ? h("button", {
+                          type: "button",
+                          className: "mh-btn is-sm",
+                          disabled: apBusy,
+                          onClick: function () { handleApToggle({ paused: !ap.paused }); },
+                        }, ap.paused ? "▶ 恢复" : "⏸ 暂停")
+                      : null,
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm",
+                      disabled: apBusy || ap.maxConcurrent <= 1,
+                      title: "减少同时解题数",
+                      onClick: function () { handleApToggle({ maxConcurrent: Math.max(1, ap.maxConcurrent - 1) }); },
+                    }, "－"),
+                    h("span", { className: "mh-mono", style: { fontSize: "11.5px" } }, ap.maxConcurrent + "题"),
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm",
+                      disabled: apBusy || ap.maxConcurrent >= 10,
+                      title: "增加同时解题数",
+                      onClick: function () { handleApToggle({ maxConcurrent: Math.min(10, ap.maxConcurrent + 1) }); },
+                    }, "＋"),
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm",
+                      disabled: apBusy,
+                      onClick: handleApTick,
+                    }, "立即巡检"),
+                    h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm",
+                      onClick: function () { setApQueueOpen(function (v) { return !v; }); },
+                    }, (apQueueOpen ? "收起队列" : "查看队列 (" + ((ap.activeSlots || []).length + (ap.queue || []).length) + ")")))),
+                apQueueOpen
+                  ? h("div", { className: "mh-detail", style: { marginTop: 0, paddingTop: "8px" } },
+                      (ap.activeSlots || []).length > 0
+                        ? h("div", null,
+                            h("p", { className: "mh-detail-sec" }, "运行中槽位（" + ap.activeSlots.length + "/" + ap.maxConcurrent + "）"),
+                            ap.activeSlots.map(function (sl) {
+                              return h("div", { key: sl.challengeKey, className: "mh-list-item mh-between" },
+                                h("span", null,
+                                  h("strong", null, sl.challengeName || sl.challengeKey),
+                                  " ",
+                                  h("span", { className: "mh-pill is-info" }, sl.source === "auto" ? "自动" : "手动")),
+                                sl.sessionId
+                                  ? h("button", {
+                                      type: "button",
+                                      className: "mh-btn is-sm",
+                                      onClick: function () { openSessionInHost(sl.sessionId); },
+                                    }, "切到会话")
+                                  : null);
+                            }))
+                        : h("div", { className: "mh-muted" }, "当前无运行中槽位"),
+                      (ap.queue || []).length > 0
+                        ? h("div", null,
+                            h("p", { className: "mh-detail-sec" }, "排队中题目（" + ap.queue.length + "）"),
+                            ap.queue.map(function (qi) {
+                              return h("div", { key: qi.challenge_key, className: "mh-list-item mh-between" },
+                                h("span", null,
+                                  h("span", { className: "mh-mono", style: { marginRight: "6px" } }, "#" + qi.position),
+                                  h("strong", null, qi.name || qi.challenge_key),
+                                  " ",
+                                  qi.pinned ? h("span", { className: "mh-pill is-warn" }, "已置顶") : null,
+                                  h("span", { className: "mh-muted" }, " · " + qi.category + " · 子蜂 " + qi.online_participants)),
+                                h("div", { className: "mh-row" },
+                                  h("button", {
+                                    type: "button",
+                                    className: "mh-btn is-sm",
+                                    onClick: function () { handleApQueueAction(qi.pinned ? "unpin" : "pin", qi.challenge_key); },
+                                  }, qi.pinned ? "取消置顶" : "⬆ 插队"),
+                                  h("button", {
+                                    type: "button",
+                                    className: "mh-btn is-sm",
+                                    onClick: function () { handleApQueueAction("skip", qi.challenge_key); },
+                                  }, "跳过")));
+                            }))
+                        : null,
+                      ((ap.skipped || []).length > 0 || (ap.failures || []).length > 0)
+                        ? h("div", null,
+                            h("div", { className: "mh-between" },
+                              h("p", { className: "mh-detail-sec", style: { margin: 0 } }, "已跳过 / 失败冷却"),
+                              h("button", {
+                                type: "button",
+                                className: "mh-btn is-sm",
+                                onClick: function () { handleApQueueAction("clear_skips", ""); },
+                              }, "全部恢复入队")),
+                            (ap.skipped || []).map(function (sk) {
+                              return h("div", { key: "sk-" + sk.challenge_key, className: "mh-list-item mh-between" },
+                                h("span", { className: "mh-muted" }, "⏭ " + (sk.name || sk.challenge_key)),
+                                h("button", {
+                                  type: "button",
+                                  className: "mh-btn is-sm",
+                                  onClick: function () { handleApQueueAction("unskip", sk.challenge_key); },
+                                }, "恢复入队"));
+                            }),
+                            (ap.failures || []).map(function (fl) {
+                              return h("div", { key: "fl-" + fl.challenge_key, className: "mh-list-item mh-between" },
+                                h("span", { className: "mh-muted" }, "⚠ " + (fl.name || fl.challenge_key) + "（重试×" + fl.count + "：" + fl.lastError + "）"),
+                                h("button", {
+                                  type: "button",
+                                  className: "mh-btn is-sm",
+                                  onClick: function () { handleApQueueAction("unskip", fl.challenge_key); },
+                                }, "立即重试"));
+                            }))
+                        : null)
+                  : null)
             : null,
           h(
             "div",
@@ -1022,6 +1271,9 @@ window.__ModuleLoader__.load({
                       }, (ch && ch.name) || ck),
                       h("span", { className: "mh-pill" }, CATEGORY_LABEL[cat] || cat.toUpperCase()),
                       h("span", { className: "mh-pill " + stCls }, STATUS_LABEL[st] || st),
+                      apSlotMap[ck] ? h("span", { className: "mh-pill is-info" }, "🤖 运行槽位") : null,
+                      !apSlotMap[ck] && apQueuePosMap[ck] ? h("span", { className: "mh-pill is-warn" }, "⏳ 排队 #" + apQueuePosMap[ck]) : null,
+                      apSkippedMap[ck] ? h("span", { className: "mh-pill" }, "⏭ 已跳过") : null,
                       isCurrent ? h("span", { className: "mh-pill is-ok" }, "✓ 本会话已加入") : null,
                     ),
                     h(
@@ -1486,6 +1738,77 @@ window.__ModuleLoader__.load({
               : null,
           ),
           h("div", { className: "mh-card" },
+            h("p", { className: "mh-detail-sec" }, "🤖 无人值守自动参战（挂机多机协同与并发排队）"),
+            h("div", { className: "mh-row", style: { gap: "18px" } },
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: apEnabled,
+                  onChange: function (e) { setApEnabled(e.target.checked); },
+                }),
+                "开启无人值守自动参战（自动新建会话、拉附件、开工、解出后拉下一题）"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: apSkipCand,
+                  onChange: function (e) { setApSkipCand(e.target.checked); },
+                }),
+                "跳过已有候选 Flag 的题")),
+            h("div", { className: "mh-grid-2" },
+              h("div", { className: "mh-field" },
+                h("label", { className: "mh-label" }, "同时自动解题上限（并发槽位，1~10）"),
+                h("input", {
+                  type: "number",
+                  min: 1,
+                  max: 10,
+                  className: "mh-input",
+                  value: apMaxConc,
+                  onChange: function (e) { setApMaxConc(Math.max(1, Math.min(10, Number(e.target.value) || 2))); },
+                })),
+              h("div", { className: "mh-field" },
+                h("label", { className: "mh-label" }, "单题在线子蜂上限（0=不限）"),
+                h("input", {
+                  type: "number",
+                  min: 0,
+                  max: 32,
+                  className: "mh-input",
+                  value: apMaxBees,
+                  onChange: function (e) { setApMaxBees(Math.max(0, Math.min(32, Number(e.target.value) || 0))); },
+                })),
+              h("div", { className: "mh-field" },
+                h("label", { className: "mh-label" }, "排队挑题策略"),
+                h("select", {
+                  className: "mh-select",
+                  value: apStrategy,
+                  onChange: function (e) { setApStrategy(e.target.value); },
+                },
+                  h("option", { value: "least_bees" }, "人最少优先 (least_bees)"),
+                  h("option", { value: "unassigned_first" }, "无人接手优先 (unassigned_first)"),
+                  h("option", { value: "oldest" }, "先出先解 (oldest)"),
+                  h("option", { value: "newest" }, "新题优先 (newest)"))),
+              h("div", { className: "mh-field" },
+                h("label", { className: "mh-label" }, "巡检心跳周期（秒，5~120）"),
+                h("input", {
+                  type: "number",
+                  min: 5,
+                  max: 120,
+                  className: "mh-input",
+                  value: apPoll,
+                  onChange: function (e) { setApPoll(Math.max(5, Math.min(120, Number(e.target.value) || 12))); },
+                }))),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "只接这些类别（留空=接全部类别）"),
+              h("div", { className: "mh-row" },
+                CATEGORIES.map(function (sk) {
+                  var active = apCats.indexOf(sk) >= 0;
+                  return h("button", {
+                    key: "ap-" + sk,
+                    type: "button",
+                    className: "mh-pill is-btn" + (active ? " is-active" : ""),
+                    onClick: function () { toggleApCat(sk); },
+                  }, (active ? "✓ " : "") + (CATEGORY_LABEL[sk] || sk));
+                })))),
+          h("div", { className: "mh-card" },
             h("p", { className: "mh-detail-sec" }, "☁️ 外部备份平台（CCB 团队题目共享平台）"),
             h("div", { className: "mh-row", style: { gap: "18px" } },
               h("label", { className: "mh-check" },
@@ -1740,7 +2063,9 @@ window.__ModuleLoader__.load({
             : status === "disabled"
               ? ""
               : "is-err is-pulse";
-      var chipLabel = binding
+      var ap = summary && summary.autopilot ? summary.autopilot : null;
+      var apSuffix = ap && ap.enabled ? " · 🤖 " + (ap.activeSlots || []).length + "/" + ap.maxConcurrent : "";
+      var chipLabel = (binding
         ? "已加入: " + (binding.challengeName || binding.challengeKey)
         : status === "connected"
           ? "Hive · " + activeCount + " 题"
@@ -1748,7 +2073,7 @@ window.__ModuleLoader__.load({
             ? "Hive 未配置"
             : status === "disabled"
               ? "Hive 已禁用"
-              : "Hive 离线";
+              : "Hive 离线") + apSuffix;
 
       return h(
         React.Fragment,
@@ -1821,7 +2146,9 @@ window.__ModuleLoader__.load({
             : status === "disabled"
               ? ""
               : "is-err is-pulse";
-      var label = binding
+      var ap = state && state.autopilot ? state.autopilot : null;
+      var apSuffix = ap && ap.enabled ? " · 🤖 " + (ap.activeSlots || []).length + "/" + ap.maxConcurrent : "";
+      var label = (binding
         ? "本会话已加入「" + (binding.challengeName || binding.challengeKey) + "」· 管理"
         : status === "connected"
           ? "Hive 在线 · " + activeCount + " 题活跃 · 点击打开题板"
@@ -1829,7 +2156,7 @@ window.__ModuleLoader__.load({
             ? "Hive 未配置 · 点击设置"
             : status === "disabled"
               ? "Hive 已禁用 · 点击开启"
-              : "Hive 离线 · 点击查看";
+              : "Hive 离线 · 点击查看") + apSuffix;
 
       return h(
         "div",

@@ -1,8 +1,11 @@
 # dsh-muteki-hive（Muteki Hive 协同蜂群 DSH 插件）
 
-面向 **DeepSeek Harness Desktop（dsh）** 的原生零依赖插件，用于一键接入 **Muteki Hive v2.1** 多机多智能体 CTF 协同平台。
+面向 **DeepSeek Harness Desktop（dsh）** 的原生零依赖插件，用于一键接入 **Muteki Hive v2.4** 多机多智能体 CTF 协同平台。
 
 ## 功能亮点
+
+- **无人值守自动参战与并发排队（v2.4 新增）**：另一台电脑开着 DSH 即可自动加入活跃题目协同作战！可在「连接设置 → 无人值守自动参战」或题板顶部状态条设置最大同时解题数（`1~10` 题）、单题子蜂上限、类别过滤、排队挑题策略（`least_bees` / `unassigned_first` / `oldest` / `newest`）及跳过待验 Flag；超出并发上限的题目自动排队，支持置顶插队与跳过；某题解出或收到平台停机指令后**自动释放槽位并立即拉起排队中的下一题**。也支持在 Web 控制台「🤖 无人值守集群」远程暂停/恢复和调整槽位数。
+- **无头 CLI 挂机守护（Claude Code / Codex / 自定义 Agent）**：无需开桌面端，通过 `GET /api/hive/v1/autopilot/runner.mjs` 下载零依赖脚本即可在备用电脑挂机并发参战。
 
 - **原生内置 22 个 `hive_*` 工具**：无需手动编辑 MCP JSON 配置，安装即用（`hive_publish_challenge`、`hive_list_challenges`、`hive_join`、`hive_next_task`、`hive_complete_intent`、`hive_orchestrate`、`hive_submit_fact`、`hive_mark_deadend`、`hive_submit_flag`、`hive_flag_verdict`、`hive_progress`、`hive_leave` 等）。
 - **多窗口会话隔离**：每个 DSH 对话标签页自动分配独立的 `Mcp-Session-Id`，并行解不同题目互不串台。
