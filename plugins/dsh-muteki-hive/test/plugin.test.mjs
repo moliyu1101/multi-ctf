@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { apply as applyPlugin } from "../index.js";
+import { createAutopilotEngine, rankCandidateChallenges } from "../lib/autopilot.js";
 import {
   pullChallengeAttachments,
   safeFilename,
@@ -800,6 +801,186 @@ describe("lib/hive-client.js & index.js integration", () => {
       assert.deepEqual(r2.skipped, ["pwn"]);
     } finally {
       await new Promise((r) => ccbServer.close(r));
+    }
+  });
+});
+
+describe("lib/autopilot.js", () => {
+  test("config persists and clamps autopilot settings", () => {
+    const dir = makeTempDir();
+    try {
+      const configPath = path.join(dir, "muteki-hive.json");
+      const saved = saveConfig(
+        {
+          autopilot: {
+            enabled: true,
+            maxConcurrent: 99,
+            maxBeesPerChallenge: -5,
+            priorityStrategy: "invalid_mode",
+            pollIntervalSec: 1,
+            categories: ["Web", "PWN", "web"],
+            skipPendingFlag: false,
+            nodeId: "my node 01",
+          },
+        },
+        { configPath, env: {} },
+      );
+      assert.equal(saved.autopilot.enabled, true);
+      assert.equal(saved.autopilot.maxConcurrent, 10);
+      assert.equal(saved.autopilot.maxBeesPerChallenge, 0);
+      assert.equal(saved.autopilot.priorityStrategy, "least_bees");
+      assert.equal(saved.autopilot.pollIntervalSec, 5);
+      assert.deepEqual(saved.autopilot.categories, ["web", "pwn"]);
+      assert.equal(saved.autopilot.skipPendingFlag, false);
+      assert.equal(saved.autopilot.nodeId, "my-node-01");
+
+      const safe = sanitizeConfig(saved);
+      assert.equal(safe.autopilot.enabled, true);
+      assert.equal(safe.autopilot.maxConcurrent, 10);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rankCandidateChallenges sorts by priority, strategy, and filters accurately", () => {
+    const challenges = [
+      { challenge_key: "c1", status: "active", category: "web", priority: "normal", online_participants: 2, created_at: 10 },
+      { challenge_key: "c2", status: "active", category: "pwn", priority: "urgent", online_participants: 1, created_at: 20 },
+      { challenge_key: "c3", status: "active", category: "web", priority: "high", online_participants: 0, created_at: 30 },
+      { challenge_key: "c4", status: "active", category: "web", priority: "urgent", auto_dispatch: false, online_participants: 0, created_at: 5 },
+      { challenge_key: "c5", status: "active", category: "web", priority: "high", candidate_flags: ["flag{x}"], online_participants: 0, created_at: 1 },
+      { challenge_key: "c6", status: "solved", category: "web", priority: "urgent", online_participants: 0, created_at: 1 },
+      { challenge_key: "c7", status: "active", category: "misc", priority: "normal", online_participants: 0, created_at: 40 },
+    ];
+    const ranked = rankCandidateChallenges(challenges, {
+      skipPendingFlag: true,
+      priorityStrategy: "least_bees",
+    });
+    assert.deepEqual(
+      ranked.map((c) => c.challenge_key),
+      ["c2", "c3", "c7", "c1"],
+    );
+
+    const capped = rankCandidateChallenges(challenges, {
+      skipPendingFlag: true,
+      maxBeesPerChallenge: 2,
+      categories: ["web", "pwn"],
+    });
+    assert.deepEqual(
+      capped.map((c) => c.challenge_key),
+      ["c2", "c3"],
+    );
+
+    const pinned = rankCandidateChallenges(challenges, {
+      skipPendingFlag: true,
+      pinnedKeys: ["c1"],
+    });
+    assert.equal(pinned[0].challenge_key, "c1");
+  });
+
+  test("autopilot enforces concurrency limit, queues remainder, auto-dequeues on solve/stop, backs off failures, and applies remote_control", async () => {
+    const dir = makeTempDir();
+    try {
+      const configPath = path.join(dir, "muteki-hive.json");
+      let cfg = saveConfig(
+        {
+          url: "https://hive.example.com",
+          token: "mh_test_autopilot_token",
+          autopilot: { enabled: true, maxConcurrent: 2, pollIntervalSec: 60 },
+        },
+        { configPath, env: {} },
+      );
+
+      let challenges = [
+        { challenge_key: "q1", run_id: "r1", name: "Q1", status: "active", category: "web", priority: "urgent", online_participants: 0, created_at: 1 },
+        { challenge_key: "q2", run_id: "r2", name: "Q2", status: "active", category: "pwn", priority: "high", online_participants: 0, created_at: 2 },
+        { challenge_key: "q3", run_id: "r3", name: "Q3", status: "active", category: "rev", priority: "normal", online_participants: 0, created_at: 3 },
+        { challenge_key: "q4", run_id: "r4", name: "Q4", status: "active", category: "misc", priority: "normal", online_participants: 0, created_at: 4 },
+      ];
+      let remoteControl = { version: 0, paused: null, max_concurrent: null };
+      const launched = [];
+      let failKey = "q3";
+      const bindings = new Map();
+
+      const fakeClient = {
+        listChallenges: async () => ({ challenges }),
+        listSessionBindings: () => [...bindings.values()],
+        autopilotHeartbeat: async (payload) => ({
+          ok: true,
+          remote_control: remoteControl,
+          recommended_queue: rankCandidateChallenges(challenges, {
+            excludeKeys: new Set(payload.exclude_keys || []),
+            skipPendingFlag: payload.skip_pending_flag,
+            priorityStrategy: payload.priority_strategy,
+          }),
+        }),
+      };
+
+      const engine = createAutopilotEngine({
+        client: fakeClient,
+        getConfig: () => cfg,
+        setConfig: (next) => { cfg = next; },
+        configOpts: { configPath, env: {} },
+        bootDelayMs: 0,
+        launchDelayMs: 0,
+        debounceMs: 0,
+        startChallengeSession: async ({ challengeKey, challengeName }) => {
+          if (challengeKey === failKey) {
+            throw new Error("boom launch fail");
+          }
+          const sessionId = `sess-${challengeKey}`;
+          launched.push(challengeKey);
+          const b = { sessionKey: sessionId, challengeKey, challengeName, runId: `r-${challengeKey}`, joinedAt: Date.now() };
+          bindings.set(sessionId, b);
+          return { ok: true, sessionId, workDir: dir, binding: b };
+        },
+      });
+
+      const st1 = await engine.reconcileAndTick({ force: true });
+      assert.deepEqual(launched, ["q1", "q2"]);
+      assert.equal(st1.activeSlots.length, 2);
+      assert.equal(st1.queue.length, 2);
+      assert.deepEqual(st1.queue.map((q) => q.challenge_key), ["q3", "q4"]);
+
+      // Solve q1 -> slot frees, q3 fails and backs off, q4 auto-dequeues!
+      challenges = challenges.map((c) => (c.challenge_key === "q1" ? { ...c, status: "solved", solved: true } : c));
+      bindings.delete("sess-q1");
+      engine.notifySlotEnded("sess-q1", "solved", { challengeKey: "q1" });
+      await new Promise((r) => setTimeout(r, 30));
+      const st2 = await engine.reconcileAndTick({ force: true });
+      assert.deepEqual(launched, ["q1", "q2", "q4"]);
+      assert.equal(st2.activeSlots.length, 2);
+      assert.equal(st2.failures.length, 1);
+      assert.equal(st2.failures[0].challenge_key, "q3");
+
+      // Queue action: skip q3, unskip q3
+      const stSkip = engine.queueAction("skip", "q3");
+      assert.equal(stSkip.skipped.some((s) => s.challenge_key === "q3"), true);
+      const stUnskip = engine.queueAction("unskip", "q3");
+      assert.equal(stUnskip.skipped.length, 0);
+      assert.equal(stUnskip.failures.length, 0);
+
+      // Directive stop marks q2 skipped so it won't auto-rejoin; q3 succeeds now that failKey is cleared
+      failKey = "";
+      bindings.delete("sess-q2");
+      engine.notifySlotEnded("sess-q2", "directive_stop", { challengeKey: "q2" });
+      await new Promise((r) => setTimeout(r, 30));
+      const st3 = await engine.reconcileAndTick({ force: true });
+      assert.equal(st3.skipped.some((s) => s.challenge_key === "q2"), true);
+      assert.deepEqual(launched, ["q1", "q2", "q4", "q3"]);
+
+      // Server remote_control pauses node and changes maxConcurrent to 3
+      remoteControl = { version: 1, paused: true, max_concurrent: 3 };
+      const st4 = await engine.reconcileAndTick({ force: true });
+      assert.equal(st4.paused, true);
+      assert.equal(st4.maxConcurrent, 3);
+      assert.equal(st4.remoteControlVersion, 1);
+      assert.equal(cfg.autopilot.paused, true);
+      assert.equal(cfg.autopilot.maxConcurrent, 3);
+
+      engine.dispose();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

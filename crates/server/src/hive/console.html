@@ -166,11 +166,12 @@
 <body>
 <header>
   <div class="brand"><div class="hex">⬡</div>Muteki <span>Hive</span></div>
-  <span class="ver">v2.1</span>
+  <span class="ver">v2.4</span>
   <div class="pill-bar" id="global-stats"></div>
   <span class="spacer"></span>
   <input id="token" class="tok" type="password" placeholder="Hive Token (mh_…)" autocomplete="off">
   <button id="connect" class="primary">连接</button>
+  <button id="btn-autopilot" class="hidden">🤖 无人值守集群</button>
   <button id="btn-tokens" class="hidden">🔑 凭据管理</button>
   <button id="btn-planner" class="accent hidden">🧠 LLM 编排</button>
   <button id="btn-publish" class="primary hidden">+ 发布题目</button>
@@ -411,6 +412,7 @@
       state.me = me.token || {};
       state.isAdmin = (state.me.perms || []).includes('admin');
       $('btn-publish').classList.remove('hidden');
+      $('btn-autopilot').classList.remove('hidden');
       $('btn-tokens').classList.toggle('hidden', !state.isAdmin);
       $('btn-planner').classList.toggle('hidden', !state.isAdmin);
       $('btn-delete-ch').classList.toggle('hidden', !state.isAdmin);
@@ -428,9 +430,21 @@
       setStatus(`${state.me ? state.me.owner : '已连接'} · ${new Date().toLocaleTimeString()}`, 'ok');
       renderGlobalStats();
       renderList();
+      refreshAutopilotBadge();
       if (state.current) loadDetail(state.current, true);
     } catch (e) {
       setStatus('连接失败: ' + e.message, 'err');
+    }
+  }
+
+  async function refreshAutopilotBadge() {
+    if (!state.token || !$('btn-autopilot')) return;
+    try {
+      const res = await api('/api/hive/v1/autopilot/nodes');
+      const n = (res.summary && res.summary.online_nodes) || 0;
+      $('btn-autopilot').textContent = n > 0 ? `🤖 无人值守 (${n})` : '🤖 无人值守集群';
+    } catch (e) {
+      // older backend without autopilot endpoint
     }
   }
 
@@ -465,10 +479,15 @@
       const done = c.done_intents || 0, total = c.total_intents || 0;
       const pct = total ? Math.round((done / total) * 100) : 0;
       const hasCand = (c.candidate_flags || []).length > 0 && c.status === 'active';
+      const prio = String(c.priority || 'normal');
+      const prioBadge = prio === 'urgent' ? '<span class="badge bad">🔥 紧急</span>' : (prio === 'high' ? '<span class="badge warn">⬆ 高优</span>' : '');
+      const manualBadge = c.auto_dispatch === false ? '<span class="badge finished">✋ 仅手动</span>' : '';
       return `
       <div class="card ${hasCand ? 'pending' : ''}" data-key="${esc(c.challenge_key)}">
         <div class="card-top">
           <h3>${esc(c.name)}</h3>
+          ${prioBadge}
+          ${manualBadge}
           ${hasCand ? `<span class="badge warn">待验Flag ×${c.candidate_flags.length}</span>` : ''}
           <span class="badge ${esc(c.status)}">${esc(c.status)}</span>
           <span class="badge cat">${esc(c.category || 'misc')}</span>
@@ -1163,6 +1182,8 @@
         <div class="field"><label>预期 Flag 数 / 最大子蜂并发</label><div style="display:flex;gap:6px"><input id="m-exp" type="number" min="1" value="1"><input id="m-maxp" type="number" min="1" max="32" value="12"></div></div>
         <div class="field"><label>任务编排模式</label><select id="m-omode"><option value="auto" selected>自动：内置 Playbook + LLM</option><option value="playbook">仅内置 Playbook DAG</option><option value="llm">仅 LLM 动态规划</option><option value="none">纯手动</option></select></div>
         <div class="field"><label>Flag 确认策略</label><select id="m-fpol"><option value="candidate" selected>两段式确认（防假 Flag 锁题）</option><option value="auto">提交即 solved</option></select></div>
+        <div class="field"><label>自动参战优先级</label><select id="m-prio"><option value="normal" selected>normal（普通）</option><option value="high">high（高优插队）</option><option value="urgent">urgent（紧急优先）</option><option value="low">low（低优排队）</option></select></div>
+        <div class="field" style="display:flex;align-items:flex-end;padding-bottom:6px"><label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text)"><input type="checkbox" id="m-autodisp" checked style="width:auto"> 允许无人值守节点自动接题</label></div>
         <div class="field full"><label>给编排器的方向提示（可选）</label><input id="m-ohint" placeholder="例如：重点关注上传解压与 JWT 伪造"></div>
         <div class="field full"><label>题面描述 *</label><textarea id="m-desc" rows="4" placeholder="粘贴题面、提示、附件说明…"></textarea></div>
         <div class="field full"><label>随题上传二进制附件（可选，多选）</label><div class="dropzone" id="m-drop" style="margin:0">点击或拖拽多个文件到这里<input type="file" id="m-files" multiple class="hidden"></div><div class="file-list" id="m-file-list"></div></div>
@@ -1197,6 +1218,8 @@
               max_participants: Number(root.querySelector('#m-maxp').value || 12),
               orchestrate_mode: root.querySelector('#m-omode').value,
               orchestrate_hint: root.querySelector('#m-ohint').value.trim(),
+              priority: root.querySelector('#m-prio').value,
+              auto_dispatch: root.querySelector('#m-autodisp').checked,
               auto_solve_on_flag: root.querySelector('#m-fpol').value === 'auto',
             },
           });
@@ -1215,10 +1238,14 @@
 
   function showEditModal() {
     const c = state.summary && state.summary.challenge; if (!c) return;
+    const curPrio = String(c.priority || 'normal');
+    const curAutoDisp = c.auto_dispatch !== false;
     openModal(`
-      <h3>更新靶机 / 追加 Hint</h3>
+      <h3>更新靶机 / 追加 Hint / 调度设置</h3>
       <div class="form-grid">
         <div class="field full"><label>新靶机地址</label><input id="e-target" value="${esc(c.target || '')}"></div>
+        <div class="field"><label>自动参战优先级</label><select id="e-prio"><option value="normal" ${curPrio === 'normal' ? 'selected' : ''}>normal（普通）</option><option value="high" ${curPrio === 'high' ? 'selected' : ''}>high（高优插队）</option><option value="urgent" ${curPrio === 'urgent' ? 'selected' : ''}>urgent（紧急优先）</option><option value="low" ${curPrio === 'low' ? 'selected' : ''}>low（低优排队）</option></select></div>
+        <div class="field" style="display:flex;align-items:flex-end;padding-bottom:6px"><label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text)"><input type="checkbox" id="e-autodisp" ${curAutoDisp ? 'checked' : ''} style="width:auto"> 允许无人值守节点自动接题</label></div>
         <div class="field full"><label>追加官方 Hint / 线索</label><textarea id="e-hint" rows="3" placeholder="例如：管理员密码包含生日…"></textarea></div>
       </div>
       <div class="modal-foot"><button id="e-cancel">取消</button><button id="e-ok" class="primary">保存并广播全队</button></div>
@@ -1228,6 +1255,10 @@
         const payload = {};
         const t = root.querySelector('#e-target').value.trim();
         if (t !== (c.target || '')) payload.target = t;
+        const p = root.querySelector('#e-prio').value;
+        if (p !== curPrio) payload.priority = p;
+        const ad = root.querySelector('#e-autodisp').checked;
+        if (ad !== curAutoDisp) payload.auto_dispatch = ad;
         const h = root.querySelector('#e-hint').value.trim();
         if (h) payload.append_hint = h;
         try {
@@ -1236,6 +1267,169 @@
         } catch (e) { toast(e.message, true); }
       };
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Modal: Unattended Auto-Pilot Cluster & Queue Setup
+  // -------------------------------------------------------------------------
+  function buildAutopilotCommands(maxC, strat) {
+    const origin = location.origin;
+    const tok = state.token || 'mh_你的个人Token';
+    const dlUrl = `${origin}/api/hive/v1/autopilot/runner.mjs?token=${encodeURIComponent(tok)}`;
+    const unixBase = `curl -fsSL "${dlUrl}" -o hive-autopilot.mjs`;
+    const winBase = `irm "${dlUrl}" -OutFile hive-autopilot.mjs`;
+    return {
+      dsh: `在另一台电脑打开 DeepSeek Harness Desktop：\n1. 安装 dsh-muteki-hive v2.4.0 插件\n2. 进入侧栏「Muteki Hive → 连接设置」填写：\n   - 服务地址: ${origin}\n   - Bearer Token: ${tok}\n3. 在「🤖 无人值守自动参战」卡片勾选开启，设置：\n   - 最大同时解题数（并发上限）: ${maxC} 题（其余自动排队）\n   - 挑题策略: ${strat}\n4. 保持 DSH 窗口开着即可，有新题自动新建独立会话并拉取附件开解；解出或队长停机后自动释放槽位并拉下一题！`,
+      claude_unix: `${unixBase}\nnode hive-autopilot.mjs \\\n  --url "${origin}" \\\n  --token "${tok}" \\\n  --runner claude \\\n  --max-concurrent ${maxC} \\\n  --strategy ${strat}`,
+      claude_win: `${winBase}\nnode hive-autopilot.mjs --url "${origin}" --token "${tok}" --runner claude --max-concurrent ${maxC} --strategy ${strat}`,
+      codex_unix: `${unixBase}\nnode hive-autopilot.mjs \\\n  --url "${origin}" \\\n  --token "${tok}" \\\n  --runner codex \\\n  --max-concurrent ${maxC} \\\n  --strategy ${strat}`,
+      codex_win: `${winBase}\nnode hive-autopilot.mjs --url "${origin}" --token "${tok}" --runner codex --max-concurrent ${maxC} --strategy ${strat}`,
+      custom: `${unixBase}\nnode hive-autopilot.mjs \\\n  --url "${origin}" \\\n  --token "${tok}" \\\n  --runner custom \\\n  --cmd 'your-agent --prompt-file "$HIVE_PROMPT_FILE"' \\\n  --max-concurrent ${maxC} \\\n  --strategy ${strat}`,
+    };
+  }
+
+  async function showAutopilotModal() {
+    let data = { nodes: [], summary: {} };
+    try { data = await api('/api/hive/v1/autopilot/nodes'); } catch (e) { toast('读取无人值守节点失败: ' + e.message, true); }
+    const renderNodesTab = (res) => {
+      const s = res.summary || {};
+      const nodes = Array.isArray(res.nodes) ? res.nodes : [];
+      const kpis = `<div class="telemetry" style="margin-bottom:12px">
+        <div class="kpi"><div class="lbl">在线挂机节点</div><div class="val" style="color:var(--ok)">${s.online_nodes || 0}/${s.total_nodes || 0}</div></div>
+        <div class="kpi"><div class="lbl">运行中槽位</div><div class="val" style="color:var(--accent)">${s.active_slots || 0}</div></div>
+        <div class="kpi"><div class="lbl">总并发容量</div><div class="val">${s.max_slots || 0}</div></div>
+        <div class="kpi"><div class="lbl">空闲可派槽位</div><div class="val" style="color:var(--purple)">${s.free_slots || 0}</div></div>
+      </div>`;
+      if (!nodes.length) {
+        return kpis + `<div class="empty" style="padding:28px">暂无已注册的无人值守节点。切换到上方 <b>「一键接入挂机电脑」</b> 标签获取 DSH / Claude / Codex 挂机命令。</div>`;
+      }
+      return kpis + `<table><thead><tr><th>节点 / 引擎</th><th>状态</th><th>并发槽位</th><th>当前在解 / 排队预览</th><th>操作</th></tr></thead><tbody>${nodes.map((n) => {
+        const canCtrl = state.isAdmin || (state.me && n.owner === state.me.owner);
+        const effPaused = Boolean(n.paused);
+        const pendCtrl = n.desired_version > (n.applied_control_version || 0);
+        const stHtml = !n.online
+          ? `<span class="badge finished">离线 · ${esc(ago(n.last_seen))}</span>`
+          : (effPaused ? '<span class="badge warn">已暂停接新题</span>' : (n.enabled === false ? '<span class="badge finished">未开启</span>' : '<span class="badge solved">运行中</span>'));
+        const activeHtml = (n.active_challenges || []).length
+          ? (n.active_challenges || []).map((a) => `<span class="badge active" style="margin:2px 2px 0 0">${esc(a.challenge_name || a.challenge_key)}</span>`).join('')
+          : '<span class="muted">空闲待命</span>';
+        const qCount = Number(n.queued_count || 0);
+        const qHtml = qCount > 0 ? `<div class="muted" style="font-size:11px;margin-top:3px">排队中: ${qCount} 题${n.last_action ? ' · ' + esc(n.last_action) : ''}</div>` : (n.last_action ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(n.last_action)}</div>` : '');
+        const targetMax = n.desired_max_concurrent && pendCtrl ? n.desired_max_concurrent : (n.max_concurrent || 2);
+        const ctrlHtml = canCtrl ? `<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+          <button class="sm ${effPaused ? 'ok' : 'warn'}" data-ap-pause="${esc(n.node_id)}" data-val="${effPaused ? 'false' : 'true'}">${effPaused ? '▶ 恢复' : '⏸ 暂停'}</button>
+          <button class="sm" data-ap-slot="${esc(n.node_id)}" data-val="${Math.max(1, targetMax - 1)}">－</button>
+          <span class="mono" style="font-size:11.5px">${targetMax}题</span>
+          <button class="sm" data-ap-slot="${esc(n.node_id)}" data-val="${Math.min(10, targetMax + 1)}">＋</button>
+          ${!n.online ? `<button class="sm bad" data-ap-del="${esc(n.node_id)}">删除</button>` : ''}
+        </div>${pendCtrl ? '<div class="muted" style="font-size:10.5px;margin-top:2px">指令待下发…</div>' : ''}` : '<span class="muted">-</span>';
+        return `<tr>
+          <td><b>${esc(n.label || n.node_id)}</b> <span class="badge cat">${esc(n.engine || 'dsh')}</span><br><span class="mono muted" style="font-size:11px">${esc(n.node_id)} · ${esc(n.host || '-')} · ${esc(n.owner || '')}</span></td>
+          <td>${stHtml}</td>
+          <td class="mono"><b>${n.active_count || 0}</b> / ${n.max_concurrent || 2}</td>
+          <td>${activeHtml}${qHtml}</td>
+          <td>${ctrlHtml}</td>
+        </tr>`;
+      }).join('')}</tbody></table>`;
+    };
+
+    openModal(`
+      <h3>🤖 无人值守集群与排队调度</h3>
+      <div class="filters" style="margin-bottom:12px">
+        <button class="tab active" data-apt="nodes">在线节点与槽位调度</button>
+        <button class="tab" data-apt="setup">一键接入挂机电脑</button>
+        <span class="spacer"></span>
+        <button class="sm" id="ap-refresh">刷新</button>
+      </div>
+      <div id="ap-pane-nodes">${renderNodesTab(data)}</div>
+      <div id="ap-pane-setup" class="hidden">
+        <div class="form-grid" style="margin-bottom:10px">
+          <div class="field"><label>每台挂机电脑最大同时解题数（并发上限）</label><input id="ap-setup-max" type="number" min="1" max="10" value="2"></div>
+          <div class="field"><label>排队挑题策略</label><select id="ap-setup-strat"><option value="least_bees" selected>人最少优先 (least_bees)</option><option value="unassigned_first">无人接手优先 (unassigned_first)</option><option value="oldest">先出先解 (oldest)</option><option value="newest">新题优先 (newest)</option></select></div>
+        </div>
+        <div class="filters" style="margin-bottom:6px">
+          <button class="tab active" data-apc="dsh">DSH Desktop</button>
+          <button class="tab" data-apc="claude_win">Claude (Windows)</button>
+          <button class="tab" data-apc="claude_unix">Claude (Linux/macOS)</button>
+          <button class="tab" data-apc="codex_win">Codex (Windows)</button>
+          <button class="tab" data-apc="codex_unix">Codex (Linux/macOS)</button>
+          <button class="tab" data-apc="custom">自定义命令</button>
+          <span class="spacer"></span>
+          <button class="sm primary" id="ap-copy-cmd">一键复制</button>
+        </div>
+        <pre class="codebox" id="ap-cmd-pre"></pre>
+        <div class="muted" style="font-size:12px">提示：挂机节点会在题目解出（<code>flag_confirmed</code>）或平台下达停机指令时自动停机、上传对话日志、释放槽位并立即拉取排队中的下一题。</div>
+      </div>
+      <div class="modal-foot"><button id="ap-close">关闭</button></div>
+    `, (root) => {
+      let curCmdKey = 'dsh';
+      const updateSetupPre = () => {
+        const mc = Math.max(1, Math.min(10, Number(root.querySelector('#ap-setup-max').value || 2)));
+        const st = root.querySelector('#ap-setup-strat').value;
+        const cmds = buildAutopilotCommands(mc, st);
+        root.querySelector('#ap-cmd-pre').textContent = cmds[curCmdKey] || '';
+      };
+      const bindNodeActions = () => {
+        root.querySelectorAll('[data-ap-pause]').forEach((b) => b.onclick = async () => {
+          try {
+            await api(`/api/hive/v1/autopilot/nodes/${encodeURIComponent(b.dataset.apPause)}/control`, {
+              method: 'POST', json: { paused: b.dataset.val === 'true' },
+            });
+            toast('已下发暂停/恢复指令（下次心跳生效）');
+            const fresh = await api('/api/hive/v1/autopilot/nodes');
+            root.querySelector('#ap-pane-nodes').innerHTML = renderNodesTab(fresh);
+            bindNodeActions();
+          } catch (e) { toast(e.message, true); }
+        });
+        root.querySelectorAll('[data-ap-slot]').forEach((b) => b.onclick = async () => {
+          try {
+            await api(`/api/hive/v1/autopilot/nodes/${encodeURIComponent(b.dataset.apSlot)}/control`, {
+              method: 'POST', json: { max_concurrent: Number(b.dataset.val) },
+            });
+            toast('已调整并发槽位上限（下次心跳生效）');
+            const fresh = await api('/api/hive/v1/autopilot/nodes');
+            root.querySelector('#ap-pane-nodes').innerHTML = renderNodesTab(fresh);
+            bindNodeActions();
+          } catch (e) { toast(e.message, true); }
+        });
+        root.querySelectorAll('[data-ap-del]').forEach((b) => b.onclick = async () => {
+          if (!confirm(`确定删除离线节点 ${b.dataset.apDel} 吗？`)) return;
+          try {
+            await api(`/api/hive/v1/autopilot/nodes/${encodeURIComponent(b.dataset.apDel)}`, { method: 'DELETE' });
+            toast('已删除节点');
+            const fresh = await api('/api/hive/v1/autopilot/nodes');
+            root.querySelector('#ap-pane-nodes').innerHTML = renderNodesTab(fresh);
+            bindNodeActions();
+            refreshAutopilotBadge();
+          } catch (e) { toast(e.message, true); }
+        });
+      };
+      bindNodeActions();
+      updateSetupPre();
+      root.querySelectorAll('[data-apt]').forEach((t) => t.onclick = () => {
+        const mode = t.dataset.apt;
+        root.querySelectorAll('[data-apt]').forEach((x) => x.classList.toggle('active', x === t));
+        root.querySelector('#ap-pane-nodes').classList.toggle('hidden', mode !== 'nodes');
+        root.querySelector('#ap-pane-setup').classList.toggle('hidden', mode !== 'setup');
+      });
+      root.querySelectorAll('[data-apc]').forEach((t) => t.onclick = () => {
+        curCmdKey = t.dataset.apc;
+        root.querySelectorAll('[data-apc]').forEach((x) => x.classList.toggle('active', x === t));
+        updateSetupPre();
+      });
+      root.querySelector('#ap-setup-max').oninput = updateSetupPre;
+      root.querySelector('#ap-setup-strat').onchange = updateSetupPre;
+      root.querySelector('#ap-copy-cmd').onclick = () => copyText(root.querySelector('#ap-cmd-pre').textContent, '挂机接入命令');
+      root.querySelector('#ap-refresh').onclick = async () => {
+        try {
+          const fresh = await api('/api/hive/v1/autopilot/nodes');
+          root.querySelector('#ap-pane-nodes').innerHTML = renderNodesTab(fresh);
+          bindNodeActions();
+          refreshAutopilotBadge();
+        } catch (e) { toast(e.message, true); }
+      };
+      root.querySelector('#ap-close').onclick = closeModal;
+    }, true);
   }
 
   function showNewIntentModal() {
@@ -1301,6 +1495,7 @@
   $('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('connect').click(); });
   $('refresh').onclick = () => state.current ? loadDetail(state.current, false) : loadChallenges();
   $('back').onclick = closeDetail;
+  $('btn-autopilot').onclick = showAutopilotModal;
   $('btn-tokens').onclick = showTokensModal;
   $('btn-planner').onclick = showPlannerModal;
   $('btn-publish').onclick = showPublishModal;

@@ -13,6 +13,7 @@ on:
       - "vendor/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "tools/hive-autopilot/**"
       - ".github/workflows/hive-release.yml"
   workflow_dispatch:
 
@@ -68,6 +69,7 @@ jobs:
           cp .cache/target/release/muteki-server dist-pkg/muteki-hive/bin/
           cp -r apps/frontend/dist dist-pkg/muteki-hive/frontend
           cp -r tools/hive-mcp dist-pkg/muteki-hive/tools/hive-mcp
+          cp -r tools/hive-autopilot dist-pkg/muteki-hive/tools/hive-autopilot
           cp -r deploy dist-pkg/muteki-hive/deploy
           cp HIVE.md README.md dist-pkg/muteki-hive/
           tar -czf muteki-hive-linux-amd64.tar.gz -C dist-pkg muteki-hive

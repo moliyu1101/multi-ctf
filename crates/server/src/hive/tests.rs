@@ -543,3 +543,210 @@ fn platform_directive_persists_replays_and_flag_verdict_emits_solved() {
     let post = state.hive.replay(&run_id, after_id);
     assert!(post.iter().any(|ev| ev["kind"] == "flag_confirmed" && ev["data"]["solved"] == true));
 }
+
+#[test]
+fn autopilot_heartbeat_queue_ranking_and_remote_control() {
+    let (_dir, state) = test_state();
+    let (admin, _) = issue_auth(&state, "captain", &["admin"]);
+    let (alice, _) = issue_auth(&state, "alice", &["publish", "join", "submit", "read"]);
+    let (bob, _) = issue_auth(&state, "bob", &["publish", "join", "submit", "read"]);
+
+    // Publish challenges with different priorities, auto_dispatch, and categories.
+    ops::publish_challenge(
+        &state,
+        &admin,
+        &json!({
+            "name": "Normal Old Web",
+            "description": "d",
+            "category": "web",
+            "challenge_key": "ap:web-normal",
+            "orchestrate_mode": "none",
+            "priority": "normal",
+        }),
+    )
+    .unwrap();
+    ops::publish_challenge(
+        &state,
+        &admin,
+        &json!({
+            "name": "High Pwn",
+            "description": "d",
+            "category": "pwn",
+            "challenge_key": "ap:pwn-high",
+            "orchestrate_mode": "none",
+            "priority": "high",
+        }),
+    )
+    .unwrap();
+    ops::publish_challenge(
+        &state,
+        &admin,
+        &json!({
+            "name": "Urgent Rev",
+            "description": "d",
+            "category": "rev",
+            "challenge_key": "ap:rev-urgent",
+            "orchestrate_mode": "none",
+            "priority": "urgent",
+        }),
+    )
+    .unwrap();
+    ops::publish_challenge(
+        &state,
+        &admin,
+        &json!({
+            "name": "Manual Only",
+            "description": "d",
+            "category": "misc",
+            "challenge_key": "ap:manual-only",
+            "orchestrate_mode": "none",
+            "priority": "urgent",
+            "auto_dispatch": false,
+        }),
+    )
+    .unwrap();
+    let pending_pub = ops::publish_challenge(
+        &state,
+        &admin,
+        &json!({
+            "name": "Pending Flag Web",
+            "description": "d",
+            "category": "web",
+            "challenge_key": "ap:web-pending",
+            "orchestrate_mode": "none",
+            "priority": "high",
+        }),
+    )
+    .unwrap();
+    let pending_run = pending_pub["run_id"].as_str().unwrap().to_owned();
+    let mut pr = ops::get_run(&state, &pending_run).unwrap();
+    pr["candidate_flags"] = json!(["flag{maybe}"]);
+    state.store.put("runs", &pending_run, &pr).unwrap();
+
+    // Join one bee on ap:pwn-high to verify max_bees_per_challenge=1 filters it out.
+    ops::join(&state, &bob, &json!({"challenge_key": "ap:pwn-high"})).unwrap();
+
+    // Alice heartbeats with skip_pending_flag=true
+    let hb = ops::autopilot_heartbeat(
+        &state,
+        &alice,
+        &json!({
+            "node_id": "dsh-alice-pc",
+            "label": "alice-pc",
+            "engine": "dsh",
+            "max_concurrent": 2,
+            "priority_strategy": "least_bees",
+            "skip_pending_flag": true,
+            "active_challenges": [],
+        }),
+    )
+    .unwrap();
+    let queue_keys: Vec<&str> = hb["recommended_queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["challenge_key"].as_str())
+        .collect();
+    assert_eq!(queue_keys, vec!["ap:rev-urgent", "ap:pwn-high", "ap:web-normal"]);
+    assert_eq!(hb["free_slots"], 2);
+
+    // Filter max_bees_per_challenge=1 excludes ap:pwn-high
+    let hb_cap = ops::autopilot_heartbeat(
+        &state,
+        &alice,
+        &json!({
+            "node_id": "dsh-alice-pc",
+            "max_concurrent": 2,
+            "max_bees_per_challenge": 1,
+            "skip_pending_flag": true,
+            "exclude_keys": ["ap:rev-urgent"],
+        }),
+    )
+    .unwrap();
+    let cap_keys: Vec<&str> = hb_cap["recommended_queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["challenge_key"].as_str())
+        .collect();
+    assert_eq!(cap_keys, vec!["ap:web-normal"]);
+
+    // Strategy newest vs least_bees when priorities match
+    let hb_newest = ops::autopilot_heartbeat(
+        &state,
+        &alice,
+        &json!({
+            "node_id": "dsh-alice-pc",
+            "priority_strategy": "newest",
+            "skip_pending_flag": false,
+        }),
+    )
+    .unwrap();
+    let newest_keys: Vec<&str> = hb_newest["recommended_queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["challenge_key"].as_str())
+        .collect();
+    assert_eq!(newest_keys[0], "ap:rev-urgent");
+    assert_eq!(newest_keys[1], "ap:web-pending");
+    assert_eq!(newest_keys[2], "ap:pwn-high");
+
+    // Non-owner member cannot control alice's node.
+    assert_eq!(
+        ops::control_autopilot_node(&state, &bob, "dsh-alice-pc", &json!({"paused": true}))
+            .unwrap_err()
+            .code,
+        "hive.forbidden"
+    );
+    // Admin can remotely pause and change max_concurrent.
+    let ctrl = ops::control_autopilot_node(
+        &state,
+        &admin,
+        "dsh-alice-pc",
+        &json!({"paused": true, "max_concurrent": 4}),
+    )
+    .unwrap();
+    assert_eq!(ctrl["node"]["desired_version"], 1);
+    let hb2 = ops::autopilot_heartbeat(
+        &state,
+        &alice,
+        &json!({"node_id": "dsh-alice-pc", "applied_control_version": 0}),
+    )
+    .unwrap();
+    assert_eq!(hb2["remote_control"]["version"], 1);
+    assert_eq!(hb2["remote_control"]["paused"], true);
+    assert_eq!(hb2["remote_control"]["max_concurrent"], 4);
+
+    // Listing nodes returns cluster summary.
+    let list = ops::list_autopilot_nodes(&state, &bob).unwrap();
+    assert_eq!(list["summary"]["online_nodes"], 1);
+    assert_eq!(list["summary"]["total_nodes"], 1);
+    assert_eq!(list["summary"]["active_challenges_count"], 5);
+
+    // Owner can update auto_dispatch via update_challenge.
+    ops::update_challenge(
+        &state,
+        &admin,
+        &json!({"challenge_key": "ap:manual-only", "auto_dispatch": true, "priority": "low"}),
+    )
+    .unwrap();
+    let hb3 = ops::autopilot_heartbeat(&state, &alice, &json!({"node_id": "dsh-alice-pc"})).unwrap();
+    assert!(
+        hb3["recommended_queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["challenge_key"] == "ap:manual-only" && r["priority"] == "low")
+    );
+
+    // Non-owner cannot delete; owner can delete.
+    assert_eq!(
+        ops::delete_autopilot_node(&state, &bob, "dsh-alice-pc")
+            .unwrap_err()
+            .code,
+        "hive.forbidden"
+    );
+    let del = ops::delete_autopilot_node(&state, &alice, "dsh-alice-pc").unwrap();
+    assert_eq!(del["deleted"], true);
+}

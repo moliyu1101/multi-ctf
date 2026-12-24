@@ -1,10 +1,17 @@
+import { createAutopilotEngine } from "./lib/autopilot.js";
 import { createCcbBackupClient } from "./lib/ccb-backup.js";
 import { loadConfig } from "./lib/config.js";
 import { createHiveClient } from "./lib/hive-client.js";
 import { buildHiveSystemPrompt } from "./lib/prompt.js";
 import { createRealtimeBridge } from "./lib/realtime.js";
 import { registerHiveTools } from "./lib/tools.js";
-import { cancelSession, dispatchSessionMessage, registerHiveWebRoutes, uploadSessionTranscript } from "./lib/web-routes.js";
+import {
+  cancelSession,
+  createChallengeStarter,
+  dispatchSessionMessage,
+  registerHiveWebRoutes,
+  uploadSessionTranscript,
+} from "./lib/web-routes.js";
 
 export const name = "dsh-muteki-hive";
 export const inject = ["tools"];
@@ -30,24 +37,59 @@ export function apply(ctx, config = {}) {
   };
 
   let realtime = null;
+  let autopilot = null;
 
   const client = createHiveClient(getConfig, {
     fetchImpl: configOpts.fetchImpl,
     hostname: configOpts.hostname,
     onBindingChange({ type, sessionKey, binding }) {
-      if (!realtime) return;
-      if (type === "joined" && sessionKey && binding) {
-        realtime.watchSession(sessionKey, binding);
-      } else if (type === "left" && sessionKey) {
-        realtime.unwatchSession(sessionKey);
-      } else if (type === "reset") {
-        realtime.disposeAll();
+      if (realtime) {
+        if (type === "joined" && sessionKey && binding) {
+          realtime.watchSession(sessionKey, binding);
+        } else if (type === "left" && sessionKey) {
+          realtime.unwatchSession(sessionKey);
+        } else if (type === "reset") {
+          realtime.disposeAll();
+        }
+      }
+      if (autopilot) {
+        if (type === "joined" && sessionKey && binding) {
+          autopilot.notifyJoined(sessionKey, binding);
+        } else if (type === "left" && sessionKey) {
+          autopilot.notifyLeft(sessionKey);
+        }
       }
     },
   });
 
   const ccbBackup = createCcbBackupClient(getConfig, {
     fetchImpl: configOpts.ccbFetchImpl ?? configOpts.fetchImpl,
+  });
+
+  const starter = createChallengeStarter({
+    ctx,
+    client,
+    ccbBackup,
+    configOpts: {
+      ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
+      ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),
+      ...(loadOpts.env ? { env: loadOpts.env } : {}),
+    },
+  });
+
+  autopilot = createAutopilotEngine({
+    client,
+    getConfig,
+    setConfig,
+    startChallengeSession: configOpts.startChallengeSession || starter.startChallengeSession,
+    configOpts: {
+      ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
+      ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),
+      ...(loadOpts.env ? { env: loadOpts.env } : {}),
+    },
+    ...(typeof configOpts.autopilotBootDelayMs === "number" ? { bootDelayMs: configOpts.autopilotBootDelayMs } : {}),
+    ...(typeof configOpts.autopilotLaunchDelayMs === "number" ? { launchDelayMs: configOpts.autopilotLaunchDelayMs } : {}),
+    ...(configOpts.hostname ? { hostname: configOpts.hostname } : {}),
   });
 
   realtime = createRealtimeBridge({
@@ -65,6 +107,9 @@ export function apply(ctx, config = {}) {
         runId: binding?.runId,
         challengeKey: binding?.challengeKey,
       }).catch(() => null),
+    onSlotEnded: (sessionKey, reason, binding) => {
+      if (autopilot) autopilot.notifySlotEnded(sessionKey, reason, binding);
+    },
     ...(typeof configOpts.pollIntervalMs === "number" ? { pollIntervalMs: configOpts.pollIntervalMs } : {}),
     ...(typeof configOpts.enableSse === "boolean" ? { enableSse: configOpts.enableSse } : {}),
     ...(typeof configOpts.stopDelayMs === "number" ? { stopDelayMs: configOpts.stopDelayMs } : {}),
@@ -73,6 +118,7 @@ export function apply(ctx, config = {}) {
   // 1. Register all 22 native hive_* tools
   const toolDisposers = registerHiveTools(ctx, client, getConfig);
   ctx.effect(() => () => {
+    if (autopilot) autopilot.dispose();
     if (realtime) realtime.disposeAll();
     client.resetSessions();
     while (toolDisposers.length > 0) {
@@ -84,6 +130,8 @@ export function apply(ctx, config = {}) {
       }
     }
   }, "dsh-muteki-hive: tools");
+
+  autopilot.start();
 
   // 2. Lazily bind systemPrompt so collaboration rules auto-inject when connected
   let promptRegistered = false;
@@ -129,6 +177,8 @@ export function apply(ctx, config = {}) {
       setConfig,
       client,
       realtime,
+      autopilot,
+      starter,
       ccbBackup,
       configOpts: {
         ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),

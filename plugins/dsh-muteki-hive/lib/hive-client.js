@@ -1,7 +1,7 @@
 import os from "node:os";
 import { clampTimeoutMs, normalizeUrl } from "./config.js";
 
-const PLUGIN_VERSION = "2.1.0";
+const PLUGIN_VERSION = "2.4.0";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 
@@ -521,6 +521,29 @@ export function createHiveClient(getConfig, opts = {}) {
     });
   }
 
+  async function autopilotHeartbeat(payload = {}, timeoutMs = 8000) {
+    return restRequest("POST", "/api/hive/v1/autopilot/heartbeat", {
+      auth: true,
+      body: payload,
+      timeoutMs,
+    });
+  }
+
+  async function listAutopilotNodes(timeoutMs = 8000) {
+    return restRequest("GET", "/api/hive/v1/autopilot/nodes", {
+      auth: true,
+      timeoutMs,
+    });
+  }
+
+  async function controlAutopilotNode(nodeId, payload = {}, timeoutMs = 8000) {
+    return restRequest(
+      "POST",
+      `/api/hive/v1/autopilot/nodes/${encodeURIComponent(nodeId)}/control`,
+      { auth: true, body: payload, timeoutMs },
+    );
+  }
+
   async function openEventsStream(runId, afterId = 0, signal) {
     const cfg = resolveConfig();
     assertReady(cfg);
@@ -641,6 +664,9 @@ export function createHiveClient(getConfig, opts = {}) {
     deleteChallenge,
     pollEvents,
     sendDirective,
+    autopilotHeartbeat,
+    listAutopilotNodes,
+    controlAutopilotNode,
     openEventsStream,
     markBindingSolved,
     diagnose,

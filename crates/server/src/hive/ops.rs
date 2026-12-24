@@ -746,6 +746,8 @@ pub fn publish_challenge(
         .map(|v| (v as usize).clamp(1, 32))
         .unwrap_or(MAX_PARTICIPANTS_PER_RUN);
     let auto_solve_on_flag = arg_bool(args, "auto_solve_on_flag").unwrap_or(false);
+    let priority = normalize_priority(arg_str(args, "priority"));
+    let auto_dispatch = arg_bool(args, "auto_dispatch").unwrap_or(true);
     let orchestrate_hint = arg_string(args, "orchestrate_hint");
     let orchestrate_mode = arg_str(args, "orchestrate_mode")
         .map(|m| m.to_ascii_lowercase())
@@ -849,6 +851,8 @@ pub fn publish_challenge(
         "orchestrate_mode": orchestrate_mode,
         "orchestrate_hint": orchestrate_hint,
         "auto_solve_on_flag": auto_solve_on_flag,
+        "priority": priority,
+        "auto_dispatch": auto_dispatch,
         "status": "active",
         "created_at": now,
         "created_by": auth.owner,
@@ -1061,6 +1065,25 @@ pub fn update_challenge(
         changes.push(format!("更新 flag 格式: {fmt}"));
     }
 
+    if let Some(raw_prio) = arg_str(args, "priority") {
+        let prio = normalize_priority(Some(raw_prio));
+        if prio != challenge["priority"].as_str().unwrap_or("normal") {
+            challenge["priority"] = json!(prio);
+            changes.push(format!("调整优先级: {prio}"));
+        }
+    }
+
+    if let Some(dispatch) = arg_bool(args, "auto_dispatch")
+        && dispatch != challenge["auto_dispatch"].as_bool().unwrap_or(true)
+    {
+        challenge["auto_dispatch"] = json!(dispatch);
+        changes.push(if dispatch {
+            "开启自动派单 (auto_dispatch=true)".to_owned()
+        } else {
+            "关闭自动派单，改为仅手动 (auto_dispatch=false)".to_owned()
+        });
+    }
+
     if let Some(new_status) = arg_str(args, "status").map(|s| s.to_ascii_lowercase()) {
         match new_status.as_str() {
             "active" => {
@@ -1194,6 +1217,8 @@ fn challenge_row(state: &AppState, doc: &Value, now: f64) -> Value {
         "category": doc["category"],
         "target": doc["target"],
         "flag_format": doc["flag_format"],
+        "priority": normalize_priority(doc["priority"].as_str()),
+        "auto_dispatch": doc["auto_dispatch"].as_bool().unwrap_or(true),
         "status": challenge_status(&run),
         "solved": run["solved"] == true,
         "flags": flags,
@@ -3780,4 +3805,412 @@ pub fn whoami(state: &Arc<AppState>, auth: &HiveAuth) -> Value {
         out["participant"] = participant_public(&participant, now);
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Pilot unattended node registry, ranking queue & remote control
+// ---------------------------------------------------------------------------
+
+pub fn normalize_priority(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("normal").trim().to_ascii_lowercase().as_str() {
+        "urgent" | "critical" | "p0" => "urgent",
+        "high" | "p1" => "high",
+        "low" | "p3" => "low",
+        _ => "normal",
+    }
+}
+
+fn priority_weight(p: &str) -> u8 {
+    match p {
+        "urgent" => 3,
+        "high" => 2,
+        "low" => 0,
+        _ => 1,
+    }
+}
+
+fn sanitize_node_id(raw: &str) -> Result<String, HiveError> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(80)
+        .collect();
+    if cleaned.is_empty() {
+        return Err(HiveError::bad(
+            "hive.invalid_node_id",
+            "node_id is required (alphanumeric, '.', '_', '-')",
+        ));
+    }
+    Ok(cleaned)
+}
+
+fn normalize_strategy(raw: Option<&str>) -> &'static str {
+    match raw
+        .unwrap_or("least_bees")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "unassigned_first" => "unassigned_first",
+        "oldest" => "oldest",
+        "newest" => "newest",
+        _ => "least_bees",
+    }
+}
+
+pub fn autopilot_heartbeat(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    body: &Value,
+) -> Result<Value, HiveError> {
+    if !auth.has("read") && !auth.has("join") {
+        return Err(HiveError::forbidden(format!(
+            "token '{}' lacks the 'read' or 'join' permission",
+            auth.owner
+        )));
+    }
+    let node_id = sanitize_node_id(arg_str(body, "node_id").unwrap_or(""))?;
+    let existing = state
+        .store
+        .get(COLL_AUTOPILOT_NODES, &node_id)
+        .map_err(|e| HiveError::internal(e.to_string()))?;
+
+    if let Some(prev) = existing.as_ref()
+        && let Some(prev_owner) = prev["owner"].as_str()
+        && prev_owner != auth.owner
+        && !auth.has("admin")
+    {
+        return Err(HiveError::forbidden(format!(
+            "auto-pilot node '{node_id}' is owned by '{prev_owner}'"
+        )));
+    }
+
+    let now = now_secs();
+    let max_concurrent = arg_f64(body, "max_concurrent")
+        .map(|v| (v.round() as i64).clamp(1, 10) as u64)
+        .unwrap_or(2);
+    let max_bees_per_challenge = arg_f64(body, "max_bees_per_challenge")
+        .map(|v| (v.round() as i64).clamp(0, 64) as usize)
+        .unwrap_or(0);
+    let skip_pending_flag = arg_bool(body, "skip_pending_flag").unwrap_or(true);
+    let strategy = normalize_strategy(arg_str(body, "priority_strategy"));
+    let categories: Vec<String> = body["categories"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active_challenges: Vec<Value> = body["active_challenges"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut exclude_keys: HashSet<String> = body["exclude_keys"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for item in &active_challenges {
+        if let Some(ck) = item["challenge_key"].as_str().filter(|s| !s.is_empty()) {
+            exclude_keys.insert(ck.to_owned());
+        }
+    }
+
+    let desired_version = existing
+        .as_ref()
+        .and_then(|p| p["desired_version"].as_u64())
+        .unwrap_or(0);
+    let desired_paused = existing
+        .as_ref()
+        .and_then(|p| p["desired_paused"].as_bool());
+    let desired_max_concurrent = existing
+        .as_ref()
+        .and_then(|p| p["desired_max_concurrent"].as_u64());
+    let applied_control_version = arg_f64(body, "applied_control_version")
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0);
+
+    let remote_control = json!({
+        "version": desired_version,
+        "paused": desired_paused,
+        "max_concurrent": desired_max_concurrent,
+    });
+
+    // Compute deterministic recommended queue
+    let cat_set: HashSet<&str> = categories.iter().map(String::as_str).collect();
+    let mut candidates: Vec<Value> = state
+        .store
+        .list(COLL_CHALLENGES)
+        .map_err(|e| HiveError::internal(e.to_string()))?
+        .iter()
+        .map(|doc| challenge_row(state, doc, now))
+        .filter(|row| {
+            if row["status"].as_str() != Some("active") {
+                return false;
+            }
+            if row["auto_dispatch"].as_bool() == Some(false) {
+                return false;
+            }
+            let key = row["challenge_key"].as_str().unwrap_or("");
+            if key.is_empty() || exclude_keys.contains(key) {
+                return false;
+            }
+            if skip_pending_flag
+                && row["candidate_flags"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty())
+            {
+                return false;
+            }
+            if !cat_set.is_empty() {
+                let cat = row["category"].as_str().unwrap_or("misc").to_ascii_lowercase();
+                if !cat_set.contains(cat.as_str()) {
+                    return false;
+                }
+            }
+            let online = row["online_participants"].as_u64().unwrap_or(0) as usize;
+            if max_bees_per_challenge > 0 && online >= max_bees_per_challenge {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        let pa = priority_weight(a["priority"].as_str().unwrap_or("normal"));
+        let pb = priority_weight(b["priority"].as_str().unwrap_or("normal"));
+        if pb != pa {
+            return pb.cmp(&pa);
+        }
+        let oa = a["online_participants"].as_u64().unwrap_or(0);
+        let ob = b["online_participants"].as_u64().unwrap_or(0);
+        let ca = a["created_at"].as_f64().unwrap_or(0.0);
+        let cb = b["created_at"].as_f64().unwrap_or(0.0);
+        match strategy {
+            "unassigned_first" => {
+                let ua = if oa == 0 { 0u8 } else { 1u8 };
+                let ub = if ob == 0 { 0u8 } else { 1u8 };
+                ua.cmp(&ub).then_with(|| {
+                    ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            }
+            "oldest" => ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal),
+            "newest" => cb.partial_cmp(&ca).unwrap_or(std::cmp::Ordering::Equal),
+            _ => oa.cmp(&ob).then_with(|| {
+                ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        }
+    });
+
+    let effective_max = if desired_version > applied_control_version {
+        desired_max_concurrent.unwrap_or(max_concurrent)
+    } else {
+        max_concurrent
+    };
+    let free_slots = effective_max.saturating_sub(active_challenges.len() as u64);
+
+    let label = arg_str(body, "label").unwrap_or(&node_id).to_owned();
+    let engine = arg_str(body, "engine")
+        .unwrap_or("dsh")
+        .to_ascii_lowercase();
+    let host = arg_str(body, "host").unwrap_or("").to_owned();
+    let enabled = arg_bool(body, "enabled").unwrap_or(true);
+    let paused = arg_bool(body, "paused").unwrap_or(false);
+    let last_action = arg_str(body, "last_action").unwrap_or("").to_owned();
+    let queued_preview: Vec<Value> = body["queued_preview"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| {
+            candidates
+                .iter()
+                .take(8)
+                .map(|r| r["challenge_key"].clone())
+                .collect()
+        });
+
+    let doc = json!({
+        "node_id": node_id,
+        "label": label,
+        "engine": engine,
+        "host": host,
+        "owner": existing.as_ref().and_then(|p| p["owner"].as_str()).unwrap_or(&auth.owner),
+        "enabled": enabled,
+        "paused": paused,
+        "max_concurrent": max_concurrent,
+        "max_bees_per_challenge": max_bees_per_challenge,
+        "priority_strategy": strategy,
+        "categories": categories,
+        "skip_pending_flag": skip_pending_flag,
+        "active_challenges": active_challenges,
+        "active_count": active_challenges.len(),
+        "queued_preview": queued_preview,
+        "queued_count": candidates.len(),
+        "last_action": last_action,
+        "applied_control_version": applied_control_version,
+        "desired_version": desired_version,
+        "desired_paused": desired_paused,
+        "desired_max_concurrent": desired_max_concurrent,
+        "last_seen": now,
+        "updated_at": now,
+    });
+    state
+        .store
+        .put(COLL_AUTOPILOT_NODES, &node_id, &doc)
+        .map_err(|e| HiveError::internal(format!("persist autopilot node: {e}")))?;
+
+    let mut node_out = doc.clone();
+    node_out["online"] = json!(true);
+    Ok(json!({
+        "ok": true,
+        "node": node_out,
+        "remote_control": remote_control,
+        "recommended_queue": candidates,
+        "free_slots": free_slots,
+        "server_time": now,
+    }))
+}
+
+pub fn list_autopilot_nodes(state: &Arc<AppState>, auth: &HiveAuth) -> Result<Value, HiveError> {
+    auth.require("read")?;
+    let now = now_secs();
+    let mut nodes: Vec<Value> = state
+        .store
+        .list(COLL_AUTOPILOT_NODES)
+        .map_err(|e| HiveError::internal(e.to_string()))?
+        .into_iter()
+        .map(|mut doc| {
+            let online = doc["last_seen"]
+                .as_f64()
+                .is_some_and(|seen| now - seen <= AUTOPILOT_NODE_TTL_SECS);
+            doc["online"] = json!(online);
+            doc
+        })
+        .collect();
+    nodes.sort_by(|a, b| {
+        let oa = a["online"].as_bool().unwrap_or(false);
+        let ob = b["online"].as_bool().unwrap_or(false);
+        ob.cmp(&oa).then_with(|| {
+            let la = a["label"].as_str().unwrap_or("");
+            let lb = b["label"].as_str().unwrap_or("");
+            la.cmp(lb)
+        })
+    });
+
+    let online_nodes = nodes
+        .iter()
+        .filter(|n| n["online"].as_bool() == Some(true))
+        .count();
+    let active_slots: u64 = nodes
+        .iter()
+        .filter(|n| n["online"].as_bool() == Some(true))
+        .map(|n| n["active_count"].as_u64().unwrap_or(0))
+        .sum();
+    let max_slots: u64 = nodes
+        .iter()
+        .filter(|n| n["online"].as_bool() == Some(true) && n["enabled"].as_bool() != Some(false) && n["paused"].as_bool() != Some(true))
+        .map(|n| n["max_concurrent"].as_u64().unwrap_or(0))
+        .sum();
+    let active_challenges_count = state
+        .store
+        .list(COLL_CHALLENGES)
+        .unwrap_or_default()
+        .iter()
+        .filter(|doc| {
+            let rid = doc["run_id"].as_str().unwrap_or("");
+            state
+                .store
+                .get("runs", rid)
+                .ok()
+                .flatten()
+                .is_some_and(|r| challenge_status(&r) == "active")
+        })
+        .count();
+
+    Ok(json!({
+        "ok": true,
+        "nodes": nodes,
+        "summary": {
+            "online_nodes": online_nodes,
+            "total_nodes": nodes.len(),
+            "active_slots": active_slots,
+            "max_slots": max_slots,
+            "free_slots": max_slots.saturating_sub(active_slots),
+            "active_challenges_count": active_challenges_count,
+            "node_ttl_secs": AUTOPILOT_NODE_TTL_SECS,
+        },
+    }))
+}
+
+pub fn control_autopilot_node(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    node_id: &str,
+    body: &Value,
+) -> Result<Value, HiveError> {
+    let mut doc = state
+        .store
+        .get(COLL_AUTOPILOT_NODES, node_id)
+        .map_err(|e| HiveError::internal(e.to_string()))?
+        .ok_or_else(|| HiveError::not_found(format!("auto-pilot node '{node_id}' not found")))?;
+    let owner = doc["owner"].as_str().unwrap_or("");
+    if !auth.has("admin") && owner != auth.owner {
+        return Err(HiveError::forbidden(format!(
+            "token '{}' cannot control auto-pilot node '{node_id}' owned by '{owner}'",
+            auth.owner
+        )));
+    }
+    if let Some(p) = arg_bool(body, "paused") {
+        doc["desired_paused"] = json!(p);
+    }
+    if let Some(mc) = arg_f64(body, "max_concurrent") {
+        let clamped = (mc.round() as i64).clamp(1, 10) as u64;
+        doc["desired_max_concurrent"] = json!(clamped);
+    }
+    let next_ver = doc["desired_version"].as_u64().unwrap_or(0) + 1;
+    doc["desired_version"] = json!(next_ver);
+    doc["updated_at"] = json!(now_secs());
+    state
+        .store
+        .put(COLL_AUTOPILOT_NODES, node_id, &doc)
+        .map_err(|e| HiveError::internal(e.to_string()))?;
+    let online = doc["last_seen"]
+        .as_f64()
+        .is_some_and(|seen| now_secs() - seen <= AUTOPILOT_NODE_TTL_SECS);
+    doc["online"] = json!(online);
+    Ok(json!({ "ok": true, "node": doc }))
+}
+
+pub fn delete_autopilot_node(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    node_id: &str,
+) -> Result<Value, HiveError> {
+    let doc = state
+        .store
+        .get(COLL_AUTOPILOT_NODES, node_id)
+        .map_err(|e| HiveError::internal(e.to_string()))?
+        .ok_or_else(|| HiveError::not_found(format!("auto-pilot node '{node_id}' not found")))?;
+    let owner = doc["owner"].as_str().unwrap_or("");
+    if !auth.has("admin") && owner != auth.owner {
+        return Err(HiveError::forbidden(format!(
+            "token '{}' cannot delete auto-pilot node '{node_id}' owned by '{owner}'",
+            auth.owner
+        )));
+    }
+    state
+        .store
+        .delete(COLL_AUTOPILOT_NODES, node_id)
+        .map_err(|e| HiveError::internal(e.to_string()))?;
+    Ok(json!({ "ok": true, "deleted": true, "node_id": node_id }))
 }

@@ -5,6 +5,25 @@ import path from "node:path";
 export const DEFAULT_SKILLS = ["web", "pwn", "rev", "crypto", "misc"];
 export const AVAILABLE_SKILLS = ["web", "pwn", "rev", "crypto", "misc", "forensics"];
 
+export const VALID_PRIORITY_STRATEGIES = [
+  "least_bees",
+  "unassigned_first",
+  "oldest",
+  "newest",
+];
+
+export const DEFAULT_AUTOPILOT_CONFIG = Object.freeze({
+  enabled: false,
+  paused: false,
+  maxConcurrent: 2,
+  maxBeesPerChallenge: 0,
+  priorityStrategy: "least_bees",
+  categories: [],
+  pollIntervalSec: 12,
+  skipPendingFlag: true,
+  nodeId: "",
+});
+
 export const DEFAULT_BACKUP_CONFIG = Object.freeze({
   enabled: false,
   url: "",
@@ -25,7 +44,88 @@ export const DEFAULT_CONFIG = Object.freeze({
   autoUploadTranscript: true,
   timeoutMs: 30000,
   backup: DEFAULT_BACKUP_CONFIG,
+  autopilot: DEFAULT_AUTOPILOT_CONFIG,
 });
+
+function defaultNodeId() {
+  const raw = String(os.hostname() || "local")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return `dsh-${raw || "local"}`;
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeStrategy(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  return VALID_PRIORITY_STRATEGIES.includes(s) ? s : DEFAULT_AUTOPILOT_CONFIG.priorityStrategy;
+}
+
+function normalizeNodeId(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return s || defaultNodeId();
+}
+
+function normalizeAutopilot(primary, fallback) {
+  const p = primary && typeof primary === "object" ? primary : {};
+  const f = fallback && typeof fallback === "object" ? fallback : {};
+  const rawCats = p.categories !== undefined ? p.categories : f.categories;
+  const categories = Array.isArray(rawCats) || typeof rawCats === "string"
+    ? normalizeSkills(rawCats)
+    : [];
+  return {
+    enabled:
+      typeof p.enabled === "boolean"
+        ? p.enabled
+        : typeof f.enabled === "boolean"
+          ? f.enabled
+          : DEFAULT_AUTOPILOT_CONFIG.enabled,
+    paused:
+      typeof p.paused === "boolean"
+        ? p.paused
+        : typeof f.paused === "boolean"
+          ? f.paused
+          : DEFAULT_AUTOPILOT_CONFIG.paused,
+    maxConcurrent: clampInt(
+      p.maxConcurrent ?? f.maxConcurrent,
+      1,
+      10,
+      DEFAULT_AUTOPILOT_CONFIG.maxConcurrent,
+    ),
+    maxBeesPerChallenge: clampInt(
+      p.maxBeesPerChallenge ?? f.maxBeesPerChallenge,
+      0,
+      32,
+      DEFAULT_AUTOPILOT_CONFIG.maxBeesPerChallenge,
+    ),
+    priorityStrategy: normalizeStrategy(p.priorityStrategy ?? f.priorityStrategy),
+    categories,
+    pollIntervalSec: clampInt(
+      p.pollIntervalSec ?? f.pollIntervalSec,
+      5,
+      120,
+      DEFAULT_AUTOPILOT_CONFIG.pollIntervalSec,
+    ),
+    skipPendingFlag:
+      typeof p.skipPendingFlag === "boolean"
+        ? p.skipPendingFlag
+        : typeof f.skipPendingFlag === "boolean"
+          ? f.skipPendingFlag
+          : DEFAULT_AUTOPILOT_CONFIG.skipPendingFlag,
+    nodeId: normalizeNodeId(p.nodeId || f.nodeId || ""),
+  };
+}
 
 export function resolveDshHome(override) {
   const raw = override || process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
@@ -222,6 +322,8 @@ export function loadConfig(opts = {}) {
           : DEFAULT_BACKUP_CONFIG.autoSync,
   };
 
+  const autopilot = normalizeAutopilot(fileData.autopilot, overrides.autopilot);
+
   return {
     enabled,
     url: safeNormalizeUrl(rawUrl),
@@ -234,6 +336,7 @@ export function loadConfig(opts = {}) {
     autoUploadTranscript,
     timeoutMs,
     backup,
+    autopilot,
     configPath,
     configuredFromEnv: {
       url: !fileData.url && Boolean(env.HIVE_URL || env.MUTEKI_HIVE_URL),
@@ -284,6 +387,7 @@ export function saveConfig(patch = {}, opts = {}) {
           ? existing.backup.autoSync
           : DEFAULT_BACKUP_CONFIG.autoSync,
     },
+    autopilot: normalizeAutopilot(existing.autopilot, DEFAULT_AUTOPILOT_CONFIG),
   };
 
   if (typeof patch.enabled === "boolean") {
@@ -330,6 +434,9 @@ export function saveConfig(patch = {}, opts = {}) {
     }
     if (typeof bp.autoSync === "boolean") next.backup.autoSync = bp.autoSync;
   }
+  if (patch.autopilot && typeof patch.autopilot === "object") {
+    next.autopilot = normalizeAutopilot(patch.autopilot, next.autopilot);
+  }
 
   fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
   const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`;
@@ -373,6 +480,7 @@ export function sanitizeConfig(cfg) {
       passwordSet: Boolean(safe.backup?.password),
       autoSync: safe.backup?.autoSync !== false,
     },
+    autopilot: normalizeAutopilot(safe.autopilot, DEFAULT_AUTOPILOT_CONFIG),
     configPath: String(safe.configPath ?? ""),
   };
 }

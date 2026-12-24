@@ -31,7 +31,7 @@ use axum::{
     Router,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -53,9 +53,12 @@ pub const COLL_SETTINGS: &str = "hive_settings";
 pub const COLL_TOKENS: &str = "hive_tokens";
 pub const COLL_INGRESS_RECEIPTS: &str = "hive_ingress_receipts";
 pub const COLL_DIRECTIVES: &str = "hive_directives";
+pub const COLL_AUTOPILOT_NODES: &str = "hive_autopilot_nodes";
 
 /// Default seconds without a tool call before a worker is marked offline and its leases reclaimed.
 pub const DEFAULT_OFFLINE_SECS: f64 = 300.0;
+/// Seconds without a heartbeat before an auto-pilot node is considered offline.
+pub const AUTOPILOT_NODE_TTL_SECS: f64 = 90.0;
 /// An attached worker that has not called any Hive tool for this long is considered offline.
 pub const PARTICIPANT_TTL_SECS: f64 = 600.0;
 /// Default intent lease TTL; renew by calling `hive_claim_intent` again.
@@ -418,6 +421,26 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/hive/v1/runs/{run}/artifacts/{id}",
             get(gateway::read_artifact),
+        )
+        .route(
+            "/api/hive/v1/autopilot/heartbeat",
+            post(gateway::autopilot_heartbeat),
+        )
+        .route(
+            "/api/hive/v1/autopilot/nodes",
+            get(gateway::list_autopilot_nodes),
+        )
+        .route(
+            "/api/hive/v1/autopilot/nodes/{node_id}/control",
+            post(gateway::control_autopilot_node),
+        )
+        .route(
+            "/api/hive/v1/autopilot/nodes/{node_id}",
+            delete(gateway::delete_autopilot_node),
+        )
+        .route(
+            "/api/hive/v1/autopilot/runner.mjs",
+            get(gateway::download_autopilot_runner),
         )
         .route("/mcp", post(mcp::handle).get(mcp::info))
         .route("/hive", get(console::page))

@@ -758,3 +758,75 @@ pub fn apply_ingress(
         .put(COLL_INGRESS_RECEIPTS, &receipt_key, &response);
     Ok(response)
 }
+
+// ---------------------------------------------------------------------------
+// Auto-Pilot unattended nodes & downloadable CLI runner
+// ---------------------------------------------------------------------------
+
+const AUTOPILOT_RUNNER_MJS: &str = include_str!("../../../../tools/hive-autopilot/hive-autopilot.mjs");
+
+pub async fn autopilot_heartbeat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::autopilot_heartbeat(&state, &auth, &body)?))
+}
+
+pub async fn list_autopilot_nodes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::list_autopilot_nodes(&state, &auth)?))
+}
+
+pub async fn control_autopilot_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::control_autopilot_node(
+        &state, &auth, &node_id, &body,
+    )?))
+}
+
+pub async fn delete_autopilot_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::delete_autopilot_node(&state, &auth, &node_id)?))
+}
+
+pub async fn download_autopilot_runner(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<QueryMap>,
+) -> Result<Response, HiveError> {
+    let auth = if let Some(token) = query.get("token").filter(|t| !t.is_empty()) {
+        tokens::authenticate(&state, token)
+            .ok_or_else(|| HiveError::unauthorized("invalid Hive token"))?
+    } else {
+        authenticate_headers(&state, &headers)?
+    };
+    auth.require("read")?;
+    let mut response = (StatusCode::OK, AUTOPILOT_RUNNER_MJS).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"hive-autopilot.mjs\""),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
