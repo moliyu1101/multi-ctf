@@ -214,6 +214,18 @@
     </div>
 
     <div id="d-flag-banner"></div>
+    <div id="d-directive-bar" class="panel" style="margin:10px 0;padding:10px 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <strong style="font-size:12.5px;white-space:nowrap">📡 向终端发指令</strong>
+      <select id="dir-target" style="max-width:170px"><option value="">全体子蜂</option></select>
+      <select id="dir-action" style="max-width:130px">
+        <option value="message">💬 发消息</option>
+        <option value="steer">🧭 转向</option>
+        <option value="stop">🛑 立刻停机</option>
+      </select>
+      <input id="dir-msg" placeholder="输入指令内容（如：已出 flag 停止 / 改查 diffpatch API）" style="flex:1;min-width:180px">
+      <button id="btn-dir-send" class="sm primary">发送指令</button>
+      <button id="btn-dir-stopall" class="sm bad">🛑 通知全队停机</button>
+    </div>
     <div class="telemetry" id="d-telemetry"></div>
 
     <!-- Collaboration Graph View -->
@@ -500,7 +512,7 @@
       state.es = es;
       es.onopen = () => { $('d-live').textContent = '● SSE 实时'; $('d-live').className = 'status ok'; };
       es.onerror = () => { $('d-live').textContent = '○ 重连中'; $('d-live').className = 'status err'; };
-      ['fact','dead_end','flag','flag_candidate','flag_confirmed','flag_rejected','progress','participant_joined','participant_left','participant_offline','participant_reconnected','intent_claimed','intent_released','intent_expired','intent_reclaimed','intent_completed','intent_renewed','orchestrated','challenge_updated','attachment_added','artifact','need_input','challenge_published'].forEach((kind) => {
+      ['fact','dead_end','flag','flag_candidate','flag_confirmed','flag_rejected','progress','participant_joined','participant_left','participant_offline','participant_reconnected','intent_claimed','intent_released','intent_expired','intent_reclaimed','intent_completed','intent_renewed','orchestrated','challenge_updated','attachment_added','artifact','need_input','challenge_published','platform_directive'].forEach((kind) => {
         es.addEventListener(kind, (ev) => {
           let payload = {}; try { payload = JSON.parse(ev.data); } catch (e) {}
           pushEvent(payload);
@@ -532,6 +544,7 @@
       case 'intent_reclaimed': text = `${d.intent_id || ''} 掉线回收 ×${d.reclaim_count || 1} (${d.reason || ''})`; break;
       case 'orchestrated': text = `新增 ${d.count || 0} 条编排任务 (${d.source || ''})`; break;
       case 'challenge_updated': text = d.summary || '题目已更新'; break;
+      case 'platform_directive': text = `指令 [${d.action || 'message'}] → ${d.target_label || d.target_worker_id || '全体'}: ${d.message || ''} (by ${d.from || ''})`; break;
       case 'attachment_added': text = `附件 ${d.filename || ''} (${fmtBytes(d.size)})`; break;
       default: text = JSON.stringify(d);
     }
@@ -562,6 +575,18 @@
     $('btn-delete-ch').classList.toggle('hidden', !state.isAdmin);
     const plannerTxt = sch.llm_planner_configured ? `LLM 规划器: ${sch.planner_provider}/${sch.planner_model}` : '内置启发式编排器';
     $('d-watchdog-info').textContent = `离线阈值: ${Math.round(sch.watchdog_offline_secs || 300)}s · ${plannerTxt}`;
+    const dirSel = $('dir-target');
+    if (dirSel) {
+      const prev = dirSel.value;
+      const parts = Array.isArray(data.participants) ? data.participants : [];
+      dirSel.innerHTML = `<option value="">全体子蜂</option>` + parts.map((p) => {
+        const wid = esc(p.worker_id || '');
+        const lbl = esc(p.agent_label || p.worker_id || 'bee');
+        const st = p.online ? '在线' : (p.status || '离线');
+        return `<option value="${wid}">${lbl} (${st})</option>`;
+      }).join('');
+      if (prev) dirSel.value = prev;
+    }
 
     // Flag banner
     const cands = r.candidate_flags || [], conf = r.confirmed_flags || r.flags || [], rejs = r.rejected_flags || [];
@@ -1279,6 +1304,28 @@
       toast(res.message || '状态已更新');
       loadDetail(c.challenge_key, true);
     } catch (e) { toast(e.message, true); }
+  };
+  async function sendPlatformDirective(action, message, targetWorkerId) {
+    const r = state.summary && state.summary.run; if (!r) return;
+    const body = { action, message };
+    if (targetWorkerId) body.target_worker_id = targetWorkerId;
+    try {
+      await api(`/api/hive/v1/runs/${encodeURIComponent(r.run_id)}/directive`, { method: 'POST', json: body });
+      toast(action === 'stop' ? '已下达停机指令' : '指令已下发至终端');
+      if ($('dir-msg')) $('dir-msg').value = '';
+      loadDetail(state.current, true);
+    } catch (e) { toast(e.message, true); }
+  }
+  $('btn-dir-send').onclick = () => {
+    const action = $('dir-action').value;
+    const msg = $('dir-msg').value.trim();
+    const target = $('dir-target').value;
+    if (!msg && action !== 'stop') { toast('请先输入指令内容', true); return; }
+    sendPlatformDirective(action, msg, target);
+  };
+  $('btn-dir-stopall').onclick = () => {
+    const msg = ($('dir-msg').value || '').trim() || '平台通知：题目已收口或请暂停，立即停止当前解题任务。';
+    sendPlatformDirective('stop', msg, '');
   };
   $('vw-graph').onclick = () => setDetailMode('graph');
   $('vw-board').onclick = () => setDetailMode('board');

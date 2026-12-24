@@ -491,3 +491,55 @@ fn publish_options_max_participants_and_delete_challenge() {
     assert_eq!(del["deleted"], true);
     assert!(ops::get_challenge(&state, "manual:limited").is_err());
 }
+
+#[test]
+fn platform_directive_persists_replays_and_flag_verdict_emits_solved() {
+    let (_dir, state) = test_state();
+    let (admin, _) = issue_auth(&state, "captain", &["admin"]);
+    let (member, _) = issue_auth(&state, "txy", &["publish", "join", "submit", "read"]);
+    let pub_res = publish(&state, &admin, "manual:dir-test");
+    let run_id = pub_res["run_id"].as_str().unwrap().to_owned();
+    let join = ops::join(&state, &member, &json!({"challenge_key": "manual:dir-test", "agent_label": "txy-dsh"})).unwrap();
+    let worker_id = join["worker_id"].as_str().unwrap().to_owned();
+
+    // Send targeted steer directive & broadcast stop directive.
+    let d1 = ops::send_directive(
+        &state,
+        &admin,
+        &run_id,
+        &json!({
+            "action": "steer",
+            "message": "Switch to diffpatch API",
+            "target_worker_id": worker_id,
+        }),
+    )
+    .unwrap();
+    assert_eq!(d1["ok"], true);
+    assert_eq!(d1["directive"]["action"], "steer");
+    assert_eq!(d1["directive"]["target_worker_id"], worker_id);
+
+    let d2 = ops::send_directive(&state, &admin, &run_id, &json!({"action": "stop"})).unwrap();
+    assert_eq!(d2["directive"]["action"], "stop");
+    assert!(!d2["directive"]["message"].as_str().unwrap().is_empty());
+
+    let replay = state.hive.replay(&run_id, 0);
+    assert!(replay.iter().any(|ev| ev["kind"] == "platform_directive" && ev["data"]["action"] == "steer"));
+    assert!(replay.iter().any(|ev| ev["kind"] == "platform_directive" && ev["data"]["action"] == "stop"));
+
+    let sum = ops::run_summary(&state, &admin, &run_id).unwrap();
+    assert_eq!(sum["directives"].as_array().unwrap().len(), 2);
+    assert!(sum["latest_event_id"].as_u64().unwrap() >= 2);
+
+    // Flag verdict emits flag_confirmed with solved=true.
+    let after_id = state.hive.latest_event_id();
+    let v = ops::flag_verdict(
+        &state,
+        &admin,
+        &json!({"flag": "flag{bidirectional-ok}", "accepted": true}),
+        Some(&run_id),
+    )
+    .unwrap();
+    assert_eq!(v["solved"], true);
+    let post = state.hive.replay(&run_id, after_id);
+    assert!(post.iter().any(|ev| ev["kind"] == "flag_confirmed" && ev["data"]["solved"] == true));
+}

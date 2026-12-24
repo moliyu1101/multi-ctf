@@ -65,12 +65,22 @@ function formatHttpError(res, body, label) {
 export function createHiveClient(getConfig, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   const hostPrefix = safeSessionSegment(opts.hostname ?? os.hostname()).slice(0, 16);
+  const onBindingChange = typeof opts.onBindingChange === "function" ? opts.onBindingChange : null;
   const sessionIds = new Map();
   const sessionBindings = new Map();
   const initializedSessions = new Set();
   const initPromises = new Map();
   let lastCredFingerprint = "";
   let rpcCounter = 0;
+
+  function emitBinding(type, sessionKey, binding) {
+    if (!onBindingChange) return;
+    try {
+      onBindingChange({ type, sessionKey, binding });
+    } catch {
+      // never break tool execution on watcher error
+    }
+  }
 
   function syncFingerprint(cfg) {
     const fp = `${cfg.url || ""}|${cfg.token || ""}`;
@@ -105,7 +115,7 @@ export function createHiveClient(getConfig, opts = {}) {
         result.challenge_key || ch.challenge_key || args?.challenge_key || "",
       );
       if (!challengeKey) return;
-      sessionBindings.set(key, {
+      const nextBinding = {
         sessionKey: key,
         mcpSessionId: sessionIdOf(key),
         challengeKey,
@@ -114,7 +124,10 @@ export function createHiveClient(getConfig, opts = {}) {
         workerId: String(result.worker_id || p.worker_id || ""),
         intent: extractIntentInfo(result),
         joinedAt: Date.now(),
-      });
+        solved: false,
+      };
+      sessionBindings.set(key, nextBinding);
+      emitBinding("joined", key, nextBinding);
       return;
     }
     if (toolName === "hive_next_task" || toolName === "hive_claim_intent") {
@@ -127,6 +140,7 @@ export function createHiveClient(getConfig, opts = {}) {
     }
     if (toolName === "hive_leave") {
       sessionBindings.delete(key);
+      emitBinding("left", key, null);
     }
   }
 
@@ -429,6 +443,47 @@ export function createHiveClient(getConfig, opts = {}) {
     });
   }
 
+  async function pollEvents(runId, afterId = 0, timeoutMs = 6000) {
+    const after = Math.max(0, Math.floor(Number(afterId) || 0));
+    return restRequest(
+      "GET",
+      `/api/hive/v1/runs/${encodeURIComponent(runId)}/events/poll?after=${after}`,
+      { auth: true, timeoutMs },
+    );
+  }
+
+  async function sendDirective(runId, payload = {}, timeoutMs = 10000) {
+    return restRequest("POST", `/api/hive/v1/runs/${encodeURIComponent(runId)}/directive`, {
+      auth: true,
+      body: payload,
+      timeoutMs,
+    });
+  }
+
+  async function openEventsStream(runId, afterId = 0, signal) {
+    const cfg = resolveConfig();
+    assertReady(cfg);
+    const after = Math.max(0, Math.floor(Number(afterId) || 0));
+    return fetchImpl(
+      `${cfg.url}/api/hive/v1/runs/${encodeURIComponent(runId)}/events?after=${after}`,
+      {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${cfg.token}`,
+          accept: "text/event-stream",
+        },
+        signal,
+      },
+    );
+  }
+
+  function markBindingSolved(sessionKey, flag) {
+    const key = safeSessionSegment(sessionKey);
+    const existing = sessionBindings.get(key);
+    if (!existing) return;
+    sessionBindings.set(key, { ...existing, solved: true, confirmedFlag: String(flag || "") });
+  }
+
   async function diagnose(overrideConfig = null) {
     const started = Date.now();
     let cfg;
@@ -496,6 +551,7 @@ export function createHiveClient(getConfig, opts = {}) {
     initPromises.clear();
     sessionIds.clear();
     sessionBindings.clear();
+    emitBinding("reset", null, null);
   }
 
   function getSessionBinding(sessionKey) {
@@ -519,6 +575,10 @@ export function createHiveClient(getConfig, opts = {}) {
     publishChallenge,
     orchestrateRun,
     deleteChallenge,
+    pollEvents,
+    sendDirective,
+    openEventsStream,
+    markBindingSolved,
     diagnose,
     resetSessions,
     getSessionId: sessionIdOf,

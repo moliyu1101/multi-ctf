@@ -12,6 +12,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   agentLabel: "",
   skills: DEFAULT_SKILLS,
   autoInjectPrompt: true,
+  autoStopOnSolved: true,
+  notifyOnCandidateFlag: true,
   timeoutMs: 30000,
 });
 
@@ -128,6 +130,20 @@ export function loadConfig(opts = {}) {
         ? overrides.autoInjectPrompt
         : DEFAULT_CONFIG.autoInjectPrompt;
 
+  const autoStopOnSolved =
+    typeof fileData.autoStopOnSolved === "boolean"
+      ? fileData.autoStopOnSolved
+      : typeof overrides.autoStopOnSolved === "boolean"
+        ? overrides.autoStopOnSolved
+        : DEFAULT_CONFIG.autoStopOnSolved;
+
+  const notifyOnCandidateFlag =
+    typeof fileData.notifyOnCandidateFlag === "boolean"
+      ? fileData.notifyOnCandidateFlag
+      : typeof overrides.notifyOnCandidateFlag === "boolean"
+        ? overrides.notifyOnCandidateFlag
+        : DEFAULT_CONFIG.notifyOnCandidateFlag;
+
   const agentLabel = String(
     fileData.agentLabel ?? overrides.agentLabel ?? env.HIVE_AGENT_LABEL ?? "",
   ).trim().slice(0, 64);
@@ -150,6 +166,8 @@ export function loadConfig(opts = {}) {
     agentLabel,
     skills,
     autoInjectPrompt,
+    autoStopOnSolved,
+    notifyOnCandidateFlag,
     timeoutMs,
     configPath,
     configuredFromEnv: {
@@ -175,6 +193,14 @@ export function saveConfig(patch = {}, opts = {}) {
       typeof existing.autoInjectPrompt === "boolean"
         ? existing.autoInjectPrompt
         : DEFAULT_CONFIG.autoInjectPrompt,
+    autoStopOnSolved:
+      typeof existing.autoStopOnSolved === "boolean"
+        ? existing.autoStopOnSolved
+        : DEFAULT_CONFIG.autoStopOnSolved,
+    notifyOnCandidateFlag:
+      typeof existing.notifyOnCandidateFlag === "boolean"
+        ? existing.notifyOnCandidateFlag
+        : DEFAULT_CONFIG.notifyOnCandidateFlag,
     timeoutMs: clampTimeoutMs(existing.timeoutMs ?? DEFAULT_CONFIG.timeoutMs),
   };
 
@@ -197,6 +223,12 @@ export function saveConfig(patch = {}, opts = {}) {
   }
   if (typeof patch.autoInjectPrompt === "boolean") {
     next.autoInjectPrompt = patch.autoInjectPrompt;
+  }
+  if (typeof patch.autoStopOnSolved === "boolean") {
+    next.autoStopOnSolved = patch.autoStopOnSolved;
+  }
+  if (typeof patch.notifyOnCandidateFlag === "boolean") {
+    next.notifyOnCandidateFlag = patch.notifyOnCandidateFlag;
   }
   if (patch.timeoutMs !== undefined) {
     next.timeoutMs = clampTimeoutMs(patch.timeoutMs);
@@ -233,6 +265,8 @@ export function sanitizeConfig(cfg) {
     agentLabel: String(safe.agentLabel ?? ""),
     skills: normalizeSkills(safe.skills),
     autoInjectPrompt: Boolean(safe.autoInjectPrompt),
+    autoStopOnSolved: safe.autoStopOnSolved !== false,
+    notifyOnCandidateFlag: safe.notifyOnCandidateFlag !== false,
     timeoutMs: clampTimeoutMs(safe.timeoutMs),
     configPath: String(safe.configPath ?? ""),
   };

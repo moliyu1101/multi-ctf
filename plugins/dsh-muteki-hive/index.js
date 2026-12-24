@@ -1,8 +1,9 @@
 import { loadConfig } from "./lib/config.js";
 import { createHiveClient } from "./lib/hive-client.js";
 import { buildHiveSystemPrompt } from "./lib/prompt.js";
+import { createRealtimeBridge } from "./lib/realtime.js";
 import { registerHiveTools } from "./lib/tools.js";
-import { registerHiveWebRoutes } from "./lib/web-routes.js";
+import { cancelSession, dispatchSessionMessage, registerHiveWebRoutes } from "./lib/web-routes.js";
 
 export const name = "dsh-muteki-hive";
 export const inject = ["tools"];
@@ -27,14 +28,38 @@ export function apply(ctx, config = {}) {
     currentConfig = next;
   };
 
+  let realtime = null;
+
   const client = createHiveClient(getConfig, {
     fetchImpl: configOpts.fetchImpl,
     hostname: configOpts.hostname,
+    onBindingChange({ type, sessionKey, binding }) {
+      if (!realtime) return;
+      if (type === "joined" && sessionKey && binding) {
+        realtime.watchSession(sessionKey, binding);
+      } else if (type === "left" && sessionKey) {
+        realtime.unwatchSession(sessionKey);
+      } else if (type === "reset") {
+        realtime.disposeAll();
+      }
+    },
+  });
+
+  realtime = createRealtimeBridge({
+    ctx,
+    client,
+    getConfig,
+    dispatchMessage: dispatchSessionMessage,
+    cancelSession,
+    ...(typeof configOpts.pollIntervalMs === "number" ? { pollIntervalMs: configOpts.pollIntervalMs } : {}),
+    ...(typeof configOpts.enableSse === "boolean" ? { enableSse: configOpts.enableSse } : {}),
+    ...(typeof configOpts.stopDelayMs === "number" ? { stopDelayMs: configOpts.stopDelayMs } : {}),
   });
 
   // 1. Register all 22 native hive_* tools
   const toolDisposers = registerHiveTools(ctx, client, getConfig);
   ctx.effect(() => () => {
+    if (realtime) realtime.disposeAll();
     client.resetSessions();
     while (toolDisposers.length > 0) {
       const dispose = toolDisposers.pop();
@@ -89,6 +114,7 @@ export function apply(ctx, config = {}) {
       getConfig,
       setConfig,
       client,
+      realtime,
       configOpts: {
         ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
         ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),

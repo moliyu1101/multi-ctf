@@ -698,7 +698,7 @@ pub fn run_closed(run: &Value) -> bool {
         )
 }
 
-fn challenge_status(run: &Value) -> &'static str {
+pub(crate) fn challenge_status(run: &Value) -> &'static str {
     if run["solved"] == true {
         "solved"
     } else if run_closed(run) {
@@ -3659,6 +3659,22 @@ pub fn run_summary(
         .map(|p| participant_public(p, now))
         .collect();
     let attachments = attachments_of_run(state, run_id);
+    let mut directives: Vec<Value> = state
+        .store
+        .list(COLL_DIRECTIVES)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d["run_id"].as_str() == Some(run_id))
+        .collect();
+    directives.sort_by(|a, b| {
+        b["created_at"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["created_at"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    directives.truncate(30);
+    directives.reverse();
     let flags = str_vec(run.get("flags"));
     let candidate_flags = str_vec(run.get("candidate_flags"));
     let confirmed_flags = str_vec(run.get("confirmed_flags"));
@@ -3685,7 +3701,69 @@ pub fn run_summary(
         "dead_ends": dead_ends,
         "intents": intents,
         "attachments": attachments,
+        "directives": directives,
+        "latest_event_id": state.hive.latest_event_id(),
         "rules": HIVE_RULES,
+    }))
+}
+
+/// Broadcast or target a platform-to-terminal directive (`message`, `steer`, `stop`).
+pub fn send_directive(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    run_id: &str,
+    args: &Value,
+) -> Result<Value, HiveError> {
+    auth.require("submit")?;
+    let _run = get_run(state, run_id)?;
+    let action = arg_str(args, "action")
+        .unwrap_or("message")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(action.as_str(), "message" | "steer" | "stop") {
+        return Err(HiveError::bad(
+            "hive.invalid_action",
+            format!("unsupported directive action '{action}'; expected message, steer, or stop"),
+        ));
+    }
+    let raw_msg = arg_string(args, "message");
+    let message = if raw_msg.is_empty() && action == "stop" {
+        "平台下达停止指令，请立即停止当前解题任务".to_owned()
+    } else if raw_msg.is_empty() {
+        return Err(HiveError::bad(
+            "hive.message_required",
+            "message is required for message/steer directives",
+        ));
+    } else {
+        raw_msg
+    };
+    let target_worker_id = arg_str(args, "target_worker_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target_label = arg_str(args, "target_label")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let directive_id = format!("dir_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let doc = json!({
+        "directive_id": directive_id,
+        "run_id": run_id,
+        "action": action,
+        "message": message,
+        "target_worker_id": target_worker_id,
+        "target_label": target_label,
+        "from": auth.owner,
+        "created_at": now_secs(),
+    });
+    state
+        .store
+        .put(COLL_DIRECTIVES, &directive_id, &doc)
+        .map_err(|e| HiveError::internal(format!("persist directive: {e}")))?;
+    state.hive.publish(run_id, "platform_directive", doc.clone());
+    Ok(json!({
+        "ok": true,
+        "directive": doc,
     }))
 }
 

@@ -52,6 +52,7 @@ pub const COLL_INTENT_META: &str = "hive_intent_meta";
 pub const COLL_SETTINGS: &str = "hive_settings";
 pub const COLL_TOKENS: &str = "hive_tokens";
 pub const COLL_INGRESS_RECEIPTS: &str = "hive_ingress_receipts";
+pub const COLL_DIRECTIVES: &str = "hive_directives";
 
 /// Default seconds without a tool call before a worker is marked offline and its leases reclaimed.
 pub const DEFAULT_OFFLINE_SECS: f64 = 300.0;
@@ -388,6 +389,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/hive/v1/runs/{run}/summary", get(gateway::run_summary))
         .route("/api/hive/v1/runs/{run}/context", get(gateway::run_context))
         .route("/api/hive/v1/runs/{run}/events", get(gateway::run_events))
+        .route("/api/hive/v1/runs/{run}/events/poll", get(gateway::poll_events))
+        .route("/api/hive/v1/runs/{run}/directive", post(gateway::send_directive))
         .route(
             "/api/hive/v1/runs/{run}/flags/verdict",
             post(gateway::flag_verdict),

@@ -7,6 +7,12 @@
 - **原生内置 22 个 `hive_*` 工具**：无需手动编辑 MCP JSON 配置，安装即用（`hive_publish_challenge`、`hive_list_challenges`、`hive_join`、`hive_next_task`、`hive_complete_intent`、`hive_orchestrate`、`hive_submit_fact`、`hive_mark_deadend`、`hive_submit_flag`、`hive_flag_verdict`、`hive_progress`、`hive_leave` 等）。
 - **多窗口会话隔离**：每个 DSH 对话标签页自动分配独立的 `Mcp-Session-Id`，并行解不同题目互不串台。
 - **自动注入协同规范**：连上平台后自动向系统提示词注入 Muteki Hive 铁律（`<untrusted_blackboard_data>` 防提示注入、两段式 Flag 验证、掉线接力 `relay_handoff`、心跳保活与 `whats_new` 增量同步），无需再额外装 skill。
+- **双向实时推送（平台 → 终端）**：
+  - 自动订阅所加入题目的实时事件（SSE 长连接 + 4 秒 JSON 轮询双保险，兼容 Cloudflare Tunnel 与旧版 Hive）。
+  - 队友或平台确认出 Flag（`flag_confirmed`）、队长下发 `stop` 指令时，**立即自动中断当前 DSH 任务**并写入收工提示，避免多机重复跑。
+  - 支持平台向指定终端或全队广播 `message`（提醒）/ `steer`（转向）/ `stop`（停机）；队友提交候选 Flag、假 Flag 驳回重开、动态靶机换地址都会实时推送到会话。
+- **比赛证据导出（Markdown / JSON）**：
+  - 一键导出「本地 DSH 完整对话 + 工具调用与输出 + Hive 共享黑板事实/死路/Flag/双向指令 + SHA256 校验摘要」，支持浏览器下载或直接保存到 `~/.dsh/muteki-hive-exports/`。
 - **对话页原生协同 UI 与一键自动加入**：
   - 对话页右上角 `Hive` 状态按钮 + 右侧滑出协同抽屉（无需离开当前对话）
   - 输入框底部可点击状态胶囊（已连接 / 已加入某题 / 活跃题数）
@@ -24,8 +30,8 @@
 方式二：PowerShell 一步安装并写入连接配置：
 
 ```powershell
-git clone https://github.com/moliyu1101/multi-ctf.git
-powershell -ExecutionPolicy Bypass -File .\multi-ctf\plugins\dsh-muteki-hive\install.ps1 `
+git clone -b dsh-plugin --single-branch https://github.com/moliyu1101/multi-ctf.git dsh-muteki-hive
+powershell -ExecutionPolicy Bypass -File .\dsh-muteki-hive\install.ps1 `
   -HiveUrl "https://你的Hive地址" `
   -HiveToken "mh_你的Token" `
   -AgentLabel "你的昵称-dsh"
@@ -40,8 +46,8 @@ powershell -ExecutionPolicy Bypass -File .\multi-ctf\plugins\dsh-muteki-hive\ins
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/moliyu1101/multi-ctf.git
-bash ./multi-ctf/plugins/dsh-muteki-hive/install.sh \
+git clone -b dsh-plugin --single-branch https://github.com/moliyu1101/multi-ctf.git dsh-muteki-hive
+bash ./dsh-muteki-hive/install.sh \
   --url "https://你的Hive地址" \
   --token "mh_你的Token" \
   --label "你的昵称-dsh"

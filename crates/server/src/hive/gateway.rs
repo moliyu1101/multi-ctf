@@ -371,6 +371,46 @@ pub async fn scheduler_state(
     Ok(Json(orchestrator::scheduler_state(&state, &run)?))
 }
 
+pub async fn send_directive(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    Ok(Json(ops::send_directive(&state, &auth, &run, &body)?))
+}
+
+pub async fn poll_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run): Path<String>,
+    Query(query): Query<QueryMap>,
+) -> Result<Json<Value>, HiveError> {
+    let auth = authenticate_headers(&state, &headers)?;
+    auth.require("read")?;
+    if state.store.get(COLL_RUN_INDEX, &run).ok().flatten().is_none() {
+        return Err(HiveError::not_found(format!(
+            "run '{run}' is not a Hive challenge run"
+        )));
+    }
+    let after = query
+        .get("after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let run_doc = ops::get_run(&state, &run)?;
+    Ok(Json(json!({
+        "ok": true,
+        "run_id": run,
+        "status": ops::challenge_status(&run_doc),
+        "solved": run_doc["solved"] == true,
+        "confirmed_flags": run_doc["confirmed_flags"].as_array().cloned().unwrap_or_default(),
+        "candidate_flags": run_doc["candidate_flags"].as_array().cloned().unwrap_or_default(),
+        "latest_id": state.hive.latest_event_id(),
+        "events": state.hive.replay(&run, after),
+    })))
+}
+
 // ---------------------------------------------------------------------------
 // SSE: live events for console & remote watchers
 // ---------------------------------------------------------------------------
@@ -415,6 +455,7 @@ pub async fn run_events(
         interval: tokio::time::Interval,
         last_id: u64,
         run_id: String,
+        sent_handshake: bool,
     }
     let initial = StreamState {
         rx: receiver,
@@ -422,8 +463,13 @@ pub async fn run_events(
         interval,
         last_id: after,
         run_id: target,
+        sent_handshake: false,
     };
     let stream = stream::unfold(initial, |mut st| async move {
+        if !st.sent_handshake {
+            st.sent_handshake = true;
+            return Some((Ok::<Event, Infallible>(Event::default().comment("connected")), st));
+        }
         loop {
             if let Some(event) = st.pending.pop_front() {
                 if let Some(id) = event["id"].as_u64() {
@@ -459,7 +505,16 @@ pub async fn run_events(
         }
     });
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
-    Ok(sse.into_response())
+    let mut response = sse.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
 }
 
 fn sse_frame(event: &Value) -> Event {

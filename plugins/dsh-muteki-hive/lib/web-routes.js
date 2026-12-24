@@ -1,7 +1,13 @@
 import crypto from "node:crypto";
 import { saveConfig, sanitizeConfig } from "./config.js";
+import {
+  buildEvidenceBundle,
+  readSessionLog,
+  renderEvidenceMarkdown,
+  saveEvidenceToDisk,
+} from "./export.js";
 
-const PLUGIN_VERSION = "2.1.0";
+const PLUGIN_VERSION = "2.2.0";
 const MAX_BODY_BYTES = 512 * 1024;
 const ROUTE_PREFIX = "/muteki-hive";
 
@@ -159,6 +165,30 @@ export function resolveFallbackSessionId(ctx) {
   return bestId;
 }
 
+export async function cancelSession(ctx, sessionId) {
+  const sid = String(sessionId || "").trim();
+  if (!sid) return { cancelled: false };
+  const controller = serviceOf(ctx, "sessionController");
+  if (controller && typeof controller.cancel === "function") {
+    try {
+      await controller.cancel({ sessionId: sid });
+      return { cancelled: true, method: "sessionController" };
+    } catch {
+      // fall through
+    }
+  }
+  const agent = serviceOf(ctx, "agents")?.get?.(sid);
+  if (agent && typeof agent.cancel === "function") {
+    try {
+      await agent.cancel({ kind: "user" }, { keepInbox: true });
+      return { cancelled: true, method: "agent.cancel" };
+    } catch {
+      // ignore
+    }
+  }
+  return { cancelled: false };
+}
+
 export async function dispatchSessionMessage(ctx, sessionId, text) {
   const sid = String(sessionId || "").trim();
   if (!sid) return { dispatched: false, error: "缺少目标会话 ID" };
@@ -246,7 +276,7 @@ export function buildAutoKickoffMessage({ challengeName, challengeKey, joinResul
 }
 
 export function registerHiveWebRoutes(ctx, deps) {
-  const { getConfig, setConfig, client, configOpts = {} } = deps;
+  const { getConfig, setConfig, client, realtime, configOpts = {} } = deps;
   const webServer = serviceOf(ctx, "webServer");
   if (!webServer || typeof webServer.register !== "function") {
     return false;
@@ -286,6 +316,12 @@ export function registerHiveWebRoutes(ctx, deps) {
     const binding = effectiveSessionId && typeof client.getSessionBinding === "function"
       ? client.getSessionBinding(effectiveSessionId)
       : null;
+    const rtStatus = effectiveSessionId && realtime?.getWatcherStatus
+      ? realtime.getWatcherStatus(effectiveSessionId)
+      : { active: false, connected: false, channel: "idle", lastEventId: 0 };
+    const notifications = effectiveSessionId && realtime?.getNotifications
+      ? realtime.getNotifications(effectiveSessionId)
+      : [];
 
     const cfg = getConfig();
     const safeCfg = sanitizeConfig(cfg);
@@ -299,6 +335,8 @@ export function registerHiveWebRoutes(ctx, deps) {
         challenges: [],
         sessionId: effectiveSessionId,
         binding,
+        realtime: rtStatus,
+        notifications,
       });
     }
     if (!cfg.url || !cfg.token) {
@@ -311,6 +349,8 @@ export function registerHiveWebRoutes(ctx, deps) {
         challenges: [],
         sessionId: effectiveSessionId,
         binding,
+        realtime: rtStatus,
+        notifications,
       });
     }
 
@@ -328,6 +368,8 @@ export function registerHiveWebRoutes(ctx, deps) {
         challenges: extractChallengesList(chRes),
         sessionId: effectiveSessionId,
         binding,
+        realtime: rtStatus,
+        notifications,
       });
     } catch (err) {
       return sendJson(res, 200, {
@@ -340,6 +382,8 @@ export function registerHiveWebRoutes(ctx, deps) {
         challenges: [],
         sessionId: effectiveSessionId,
         binding,
+        realtime: rtStatus,
+        notifications,
       });
     }
   }
@@ -562,11 +606,119 @@ export function registerHiveWebRoutes(ctx, deps) {
     }
   }
 
+  async function handleDirective(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      const body = await readJsonBody(req);
+      const runId = String(body.runId ?? body.run_id ?? "").trim();
+      if (!runId) return sendJson(res, 400, { ok: false, error: "缺少 runId" });
+      const action = String(body.action || "message").trim().toLowerCase();
+      const message = String(body.message || "").trim();
+      if (!message && action !== "stop") {
+        return sendJson(res, 400, { ok: false, error: "请输入指令内容" });
+      }
+      const payload = { action, message };
+      if (body.target_worker_id) payload.target_worker_id = String(body.target_worker_id).trim();
+      if (body.target_label) payload.target_label = String(body.target_label).trim();
+      const result = await client.sendDirective(runId, payload);
+      return sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function buildExportPayload(params) {
+    const format = String(params.format || "md").toLowerCase() === "json" ? "json" : "md";
+    const sessionId = String(params.sessionId || "").trim() || resolveFallbackSessionId(ctx);
+    const binding = sessionId && typeof client.getSessionBinding === "function"
+      ? client.getSessionBinding(sessionId)
+      : null;
+    const runId = String(params.runId || binding?.runId || "").trim();
+    const challengeKey = String(params.challengeKey || binding?.challengeKey || "").trim();
+
+    const [sessionLog, summary] = await Promise.all([
+      sessionId ? readSessionLog(ctx, sessionId) : Promise.resolve({ sessionId: "", header: null, cwd: "", events: [] }),
+      runId ? client.getRunSummary(runId, 10000).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    const bundle = buildEvidenceBundle({
+      sessionId,
+      sessionLog,
+      binding,
+      summary,
+      challengeKey,
+    });
+    const content = format === "json"
+      ? `${JSON.stringify(bundle, null, 2)}\n`
+      : renderEvidenceMarkdown(bundle);
+    const ext = format === "json" ? "json" : "md";
+    const filename = `${bundle.suggested_basename}-evidence.${ext}`;
+    return { format, filename, content, bundle };
+  }
+
+  async function handleExport(req, res) {
+    if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+    if (!isTrustedRequest(req)) return sendJson(res, 403, { ok: false, error: "forbidden origin" });
+    try {
+      const { format, filename, content } = await buildExportPayload({
+        sessionId: queryParam(req, "sessionId"),
+        format: queryParam(req, "format"),
+        runId: queryParam(req, "runId"),
+        challengeKey: queryParam(req, "challengeKey"),
+      });
+      const contentType = format === "json"
+        ? "application/json; charset=utf-8"
+        : "text/markdown; charset=utf-8";
+      const safeAscii = filename.replace(/[^\x20-\x7E]/g, "_");
+      res.writeHead(200, {
+        "content-type": contentType,
+        "content-disposition": `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        "cache-control": "no-store",
+      });
+      res.end(content);
+    } catch (err) {
+      return sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handleExportSave(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      const body = await readJsonBody(req);
+      const { filename, content, bundle } = await buildExportPayload(body);
+      const saved = saveEvidenceToDisk({
+        filename,
+        content,
+        dshHome: configOpts.dshHome,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        ...saved,
+        eventCount: bundle.conversation?.length || 0,
+        integrity: bundle.integrity,
+      });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const routes = [
     ["csrf", handleCsrf],
     ["state", handleState],
     ["join", handleJoin],
     ["leave", handleLeave],
+    ["directive", handleDirective],
+    ["export", handleExport],
+    ["export-save", handleExportSave],
     ["config", handleConfig],
     ["test", handleTest],
     ["publish", handlePublish],

@@ -12,8 +12,10 @@ import {
   sanitizeConfig,
   saveConfig,
 } from "../lib/config.js";
+import { buildEvidenceBundle, renderEvidenceMarkdown } from "../lib/export.js";
 import { createHiveClient } from "../lib/hive-client.js";
 import { buildHiveSystemPrompt } from "../lib/prompt.js";
+import { createRealtimeBridge } from "../lib/realtime.js";
 import { HIVE_TOOL_DEFS } from "../lib/tools.js";
 
 function makeTempDir() {
@@ -165,10 +167,44 @@ describe("lib/hive-client.js & index.js integration", () => {
       }
       if (url.pathname === "/api/hive/v1/runs/run_01/summary") {
         return send(200, {
+          challenge: {
+            challenge_key: "web:ez-ssti",
+            name: "ez-ssti",
+            category: "web",
+            target: "http://10.0.0.1:8080",
+            status: "solved",
+          },
+          run: {
+            run_id: "run_01",
+            status: "solved",
+            solved: true,
+            confirmed_flags: ["flag{demo-solved}"],
+            candidate_flags: [],
+          },
           participants: [{ agent_label: "bee-1", engine: "dsh", status: "online" }],
           intents: [{ intent_id: "intent_1", direction: "Recon", status: "open" }],
-          facts: [],
+          facts: [{ fact_id: "fact_001", title: "SSTI confirmed", content: "{{7*7}} => 49" }],
           dead_ends: [],
+          directives: [],
+        });
+      }
+      if (url.pathname === "/api/hive/v1/runs/run_01/events/poll") {
+        return send(200, {
+          ok: true,
+          run_id: "run_01",
+          status: "active",
+          solved: false,
+          confirmed_flags: [],
+          candidate_flags: [],
+          latest_id: 0,
+          events: [],
+        });
+      }
+      if (url.pathname === "/api/hive/v1/runs/run_01/directive" && req.method === "POST") {
+        const body = await readJson(req);
+        return send(200, {
+          ok: true,
+          directive: { directive_id: "dir_1", run_id: "run_01", from: "txy", ...body },
         });
       }
       if (url.pathname === "/api/hive/v1/challenges/web%3Aez-ssti/attachments") {
@@ -490,5 +526,108 @@ describe("lib/hive-client.js & index.js integration", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("realtime bridge auto-cancels on solved/stop, honors targeted directives, and deduplicates", async () => {
+    const cancelled = [];
+    const dispatched = [];
+    const markedSolved = [];
+    const mockClient = {
+      pollEvents: async () => ({ ok: true, events: [], latest_id: 0, solved: false }),
+      markBindingSolved: (sid, flag) => markedSolved.push({ sid, flag }),
+    };
+
+    const bridge = createRealtimeBridge({
+      ctx: {},
+      client: mockClient,
+      getConfig: () => ({ autoStopOnSolved: true, notifyOnCandidateFlag: true, agentLabel: "txy-dsh" }),
+      dispatchMessage: async (_ctx, sid, text) => dispatched.push({ sid, text }),
+      cancelSession: async (_ctx, sid) => cancelled.push(sid),
+      enableSse: false,
+      pollIntervalMs: 60000,
+      stopDelayMs: 0,
+    });
+
+    try {
+      bridge.watchSession("sess-1", {
+        runId: "run_01",
+        challengeKey: "web:ez-ssti",
+        challengeName: "ez-ssti",
+        workerId: "w_txy",
+      });
+
+      // Directive targeting a different worker must be ignored.
+      await bridge.handleEventForTest("sess-1", {
+        id: 10,
+        kind: "platform_directive",
+        data: { directive_id: "d_other", action: "stop", target_worker_id: "w_mac", message: "stop mac only" },
+      });
+      assert.equal(cancelled.length, 0);
+
+      // Targeted steer cancels & dispatches steer message.
+      await bridge.handleEventForTest("sess-1", {
+        id: 11,
+        kind: "platform_directive",
+        data: { directive_id: "d_steer", action: "steer", target_worker_id: "w_txy", from: "captain", message: "check diffpatch" },
+      });
+      assert.equal(cancelled.length, 1);
+      assert.match(dispatched[0].text, /转向指令.*check diffpatch/);
+
+      // Broadcast flag_confirmed(solved=true) cancels & notifies once (deduped on repeat).
+      await bridge.handleEventForTest("sess-1", {
+        id: 12,
+        kind: "flag_confirmed",
+        data: { flag: "flag{abc}", solved: true },
+      });
+      await bridge.handleEventForTest("sess-1", {
+        id: 13,
+        kind: "flag_confirmed",
+        data: { flag: "flag{abc}", solved: true },
+      });
+      assert.equal(cancelled.length, 2);
+      assert.equal(markedSolved.length, 1);
+      assert.equal(markedSolved[0].flag, "flag{abc}");
+      assert.match(dispatched[1].text, /flag\{abc\}.*已自动中断/);
+      assert.equal(bridge.getNotifications("sess-1").length, 2);
+    } finally {
+      bridge.disposeAll();
+    }
+  });
+
+  test("export module builds complete Markdown/JSON evidence with SHA256 digest", () => {
+    const bundle = buildEvidenceBundle({
+      sessionId: "sess-ev",
+      challengeKey: "web:ez-ssti",
+      binding: { challengeKey: "web:ez-ssti", challengeName: "ez-ssti", runId: "run_01", solved: true },
+      summary: {
+        challenge: { name: "ez-ssti", challenge_key: "web:ez-ssti", category: "web", target: "http://10.0.0.1:8080" },
+        run: { run_id: "run_01", status: "solved", solved: true, confirmed_flags: ["flag{ev-ok}"] },
+        participants: [{ agent_label: "txy-dsh", engine: "dsh", node: "win", status: "left", handoff: "done" }],
+        facts: [{ fact_id: "fact_001", title: "RCE ok", content: "cat /flag -> flag{ev-ok}" }],
+        dead_ends: [{ reason: "SQLi not present" }],
+        directives: [{ action: "stop", from: "captain", message: "solved stop" }],
+      },
+      sessionLog: {
+        sessionId: "sess-ev",
+        cwd: "C:\\ctf\\ez-ssti",
+        events: [
+          { type: "session/title", data: { title: "ez-ssti solve" } },
+          { type: "user/message", seq: 1, time: 1798081543000, data: { source: { kind: "user" }, content: [{ type: "text", text: "Solve ez-ssti" }] } },
+          { type: "tool/call", seq: 2, time: 1798081550000, data: { callId: "c1", name: "bash", arguments: "{\"cmd\":\"curl http://10.0.0.1:8080\"}" } },
+          { type: "tool/result", seq: 3, time: 1798081552000, data: { message: { toolCallId: "c1", content: [{ type: "text", text: "flag{ev-ok}" }] } } },
+          { type: "assistant/message", seq: 4, time: 1798081555000, data: { message: { content: [{ type: "text", text: "Got flag{ev-ok}" }] } } },
+        ],
+      },
+    });
+
+    assert.equal(bundle.conversation.length, 4);
+    assert.match(bundle.integrity.digest, /^[0-9a-f]{64}$/);
+    const md = renderEvidenceMarkdown(bundle);
+    assert.match(md, /# CTF 解题证据记录：ez-ssti/);
+    assert.match(md, /flag\{ev-ok\}/);
+    assert.match(md, /RCE ok/);
+    assert.match(md, /SQLi not present/);
+    assert.match(md, /平台双向指令记录/);
+    assert.match(md, /完整性摘要 \(SHA256\)/);
   });
 });

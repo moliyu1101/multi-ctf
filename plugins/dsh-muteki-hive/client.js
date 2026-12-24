@@ -359,6 +359,32 @@ window.__ModuleLoader__.load({
       var cfgPrompt = cfgPromptPair[0];
       var setCfgPrompt = cfgPromptPair[1];
 
+      var cfgAutoStopPair = useState(true);
+      var cfgAutoStop = cfgAutoStopPair[0];
+      var setCfgAutoStop = cfgAutoStopPair[1];
+
+      var cfgCandNotifyPair = useState(true);
+      var cfgCandNotify = cfgCandNotifyPair[0];
+      var setCfgCandNotify = cfgCandNotifyPair[1];
+
+      var dirTargetPair = useState("");
+      var dirTarget = dirTargetPair[0];
+      var setDirTarget = dirTargetPair[1];
+
+      var dirActionPair = useState("message");
+      var dirAction = dirActionPair[0];
+      var setDirAction = dirActionPair[1];
+
+      var dirMsgPair = useState("");
+      var dirMsg = dirMsgPair[0];
+      var setDirMsg = dirMsgPair[1];
+
+      var dirBusyPair = useState(false);
+      var dirBusy = dirBusyPair[0];
+      var setDirBusy = dirBusyPair[1];
+
+      var seenNotifRef = React.useRef("");
+
       var diagPair = useState(null);
       var diag = diagPair[0];
       var setDiag = diagPair[1];
@@ -419,7 +445,17 @@ window.__ModuleLoader__.load({
               setCfgSkills(Array.isArray(data.config.skills) ? data.config.skills : []);
               setCfgEnabled(data.config.enabled !== false);
               setCfgPrompt(data.config.autoInjectPrompt !== false);
+              setCfgAutoStop(data.config.autoStopOnSolved !== false);
+              setCfgCandNotify(data.config.notifyOnCandidateFlag !== false);
               setFormInited(true);
+            }
+            if (Array.isArray(data.notifications) && data.notifications.length > 0) {
+              var latest = data.notifications[0];
+              if (latest && latest.id && latest.id !== seenNotifRef.current) {
+                var wasInit = Boolean(seenNotifRef.current);
+                seenNotifRef.current = latest.id;
+                if (wasInit) notify(latest.title + "：" + latest.message, latest.kind === "flag_rejected");
+              }
             }
           } else if (manual) {
             notify((data && data.error) || "刷新失败", true);
@@ -571,6 +607,8 @@ window.__ModuleLoader__.load({
           agentLabel: cfgLabel,
           skills: cfgSkills,
           autoInjectPrompt: cfgPrompt,
+          autoStopOnSolved: cfgAutoStop,
+          notifyOnCandidateFlag: cfgCandNotify,
         };
         if (clearToken) payload.clearToken = true;
         else if (cfgToken.trim()) payload.token = cfgToken.trim();
@@ -629,11 +667,67 @@ window.__ModuleLoader__.load({
         });
       }
 
+      function handleExportDownload(format, ch) {
+        var qs = [];
+        qs.push("format=" + encodeURIComponent(format || "md"));
+        if (effectiveSessionId) qs.push("sessionId=" + encodeURIComponent(effectiveSessionId));
+        if (ch && ch.run_id) qs.push("runId=" + encodeURIComponent(ch.run_id));
+        if (ch && challengeKeyOf(ch)) qs.push("challengeKey=" + encodeURIComponent(challengeKeyOf(ch)));
+        var url = API_BASE + "/export?" + qs.join("&");
+        var a = document.createElement("a");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noreferrer";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        notify("正在导出证据 (" + (format === "json" ? "JSON" : "Markdown") + ")…", false);
+      }
+
+      function handleExportSave(format, ch) {
+        apiPost("export-save", {
+          format: format || "md",
+          sessionId: effectiveSessionId,
+          runId: (ch && ch.run_id) || (binding && binding.runId) || "",
+          challengeKey: (ch && challengeKeyOf(ch)) || (binding && binding.challengeKey) || "",
+        }).then(function (res) {
+          if (res && res.ok) {
+            notify("已保存证据到：" + res.path + " (" + res.eventCount + " 条)", false);
+          } else {
+            notify((res && res.error) || "保存证据失败", true);
+          }
+        });
+      }
+
+      function handleSendDirective(ch, actionOverride, msgOverride, targetOverride) {
+        var runId = String((ch && ch.run_id) || "");
+        if (!runId) return notify("缺少 run_id", true);
+        var act = actionOverride || dirAction;
+        var msg = msgOverride !== undefined ? msgOverride : dirMsg.trim();
+        var target = targetOverride !== undefined ? targetOverride : dirTarget;
+        if (!msg && act !== "stop") return notify("请输入指令内容", true);
+        setDirBusy(true);
+        var payload = { runId: runId, action: act, message: msg };
+        if (target) payload.target_worker_id = target;
+        apiPost("directive", payload).then(function (res) {
+          setDirBusy(false);
+          if (res && res.ok) {
+            setDirMsg("");
+            notify(act === "stop" ? "已向终端下达停机指令" : "指令已发送至终端", false);
+            loadDetail(ch);
+          } else {
+            notify((res && res.error) || "指令下发失败", true);
+          }
+        });
+      }
+
       var status = state ? state.status : "unconfigured";
       var meta = statusMeta(status);
       var cfg = (state && state.config) || {};
       var me = (state && state.me) || null;
       var meToken = me ? (me.token || me) : null;
+      var rt = (state && state.realtime) || { active: false, connected: false, channel: "idle" };
+      var notifications = (state && Array.isArray(state.notifications) ? state.notifications : []);
       var challenges = (state && Array.isArray(state.challenges) ? state.challenges : []);
       var filtered = statusFilter === "all"
         ? challenges
@@ -787,6 +881,16 @@ window.__ModuleLoader__.load({
               disabled: isBusy,
               onClick: function () { loadDetail(ch); },
             }, "刷新详情"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              onClick: function () { handleExportDownload("md", ch); },
+            }, "导出证据 .md"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              onClick: function () { handleExportDownload("json", ch); },
+            }, "JSON"),
             isAdmin
               ? h("button", {
                   type: "button",
@@ -795,6 +899,47 @@ window.__ModuleLoader__.load({
                 }, "删除题目")
               : null,
           ),
+          h("div", { className: "mh-card is-soft", style: { padding: "8px 10px", gap: "6px" } },
+            h("p", { className: "mh-detail-sec", style: { margin: 0 } }, "📡 向终端下发实时指令（平台 → 终端）"),
+            h("div", { className: "mh-row" },
+              h("select", {
+                className: "mh-select",
+                style: { width: "auto", minWidth: "110px", padding: "4px 6px", fontSize: "11.5px" },
+                value: dirTarget,
+                onChange: function (e) { setDirTarget(e.target.value); },
+              }, [h("option", { key: "", value: "" }, "全体子蜂")].concat(participants.map(function (p, idx) {
+                var wid = String(p.worker_id || "");
+                var lbl = String(p.agent_label || wid || "bee");
+                return h("option", { key: wid || idx, value: wid }, lbl);
+              }))),
+              h("select", {
+                className: "mh-select",
+                style: { width: "auto", padding: "4px 6px", fontSize: "11.5px" },
+                value: dirAction,
+                onChange: function (e) { setDirAction(e.target.value); },
+              },
+                h("option", { value: "message" }, "发消息"),
+                h("option", { value: "steer" }, "转向"),
+                h("option", { value: "stop" }, "立刻停机")),
+              h("input", {
+                className: "mh-input",
+                style: { flex: 1, minWidth: "120px", padding: "4px 8px", fontSize: "11.5px" },
+                placeholder: "输入指令内容…",
+                value: dirMsg,
+                onChange: function (e) { setDirMsg(e.target.value); },
+              }),
+              h("button", {
+                type: "button",
+                className: "mh-btn is-primary is-sm",
+                disabled: dirBusy,
+                onClick: function () { handleSendDirective(ch); },
+              }, "发送"),
+              h("button", {
+                type: "button",
+                className: "mh-btn is-danger is-sm",
+                disabled: dirBusy,
+                onClick: function () { handleSendDirective(ch, "stop", "平台通知：请立即停止当前解题任务", ""); },
+              }, "全队停机"))),
           isBusy && !detail
             ? h("div", { className: "mh-muted" }, "正在加载房间黑板详情…")
             : null,
@@ -984,7 +1129,21 @@ window.__ModuleLoader__.load({
                   checked: cfgPrompt,
                   onChange: function (e) { setCfgPrompt(e.target.checked); },
                 }),
-                "自动注入协同提示词")),
+                "自动注入协同提示词"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgAutoStop,
+                  onChange: function (e) { setCfgAutoStop(e.target.checked); },
+                }),
+                "出 Flag / 停机指令自动中断当前任务"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgCandNotify,
+                  onChange: function (e) { setCfgCandNotify(e.target.checked); },
+                }),
+                "队友交候选 Flag 实时提醒")),
             h("div", { className: "mh-row", style: { paddingTop: "4px" } },
               h("button", {
                 type: "button",
@@ -1083,26 +1242,49 @@ window.__ModuleLoader__.load({
                 "div",
                 { className: "mh-row" },
                 h("span", { className: "mh-mono" }, "会话 " + shortSession(effectiveSessionId)),
-                binding
+                  binding
                   ? h(
                       React.Fragment,
                       null,
                       h("span", { className: "mh-pill is-ok" }, "已加入：" + (binding.challengeName || binding.challengeKey)),
+                      binding.solved ? h("span", { className: "mh-pill is-warn" }, "已解出") : null,
+                      rt.active
+                        ? h("span", { className: "mh-pill " + (rt.connected ? "is-info" : "is-warn"), title: "通道：" + (rt.channel || "connecting") },
+                            rt.connected ? "双向推送在线" : "推送重连中")
+                        : null,
                       binding.intent && binding.intent.intentId
                         ? h("span", { className: "mh-muted mh-mono" }, "任务 " + binding.intent.intentId)
                         : null,
                     )
                   : h("span", { className: "mh-muted" }, "尚未加入任何题目"),
               ),
-              binding
-                ? h("button", {
-                    type: "button",
-                    className: "mh-btn is-danger is-sm",
-                    disabled: leaving,
-                    onClick: handleLeave,
-                  }, leaving ? "离开中…" : "离开房间")
-                : null,
+              h("div", { className: "mh-row" },
+                h("button", {
+                  type: "button",
+                  className: "mh-btn is-sm",
+                  title: "下载本会话 + 黑板证据 Markdown（比赛提交）",
+                  onClick: function () { handleExportDownload("md", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
+                }, "导出 .md"),
+                h("button", {
+                  type: "button",
+                  className: "mh-btn is-sm",
+                  title: "保存证据到 ~/.dsh/muteki-hive-exports/",
+                  onClick: function () { handleExportSave("md", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
+                }, "存本地"),
+                binding
+                  ? h("button", {
+                      type: "button",
+                      className: "mh-btn is-danger is-sm",
+                      disabled: leaving,
+                      onClick: handleLeave,
+                    }, leaving ? "离开中…" : "离开房间")
+                  : null),
             )
+          : null,
+        notifications.length > 0
+          ? h("div", { className: "mh-banner is-warn", style: { margin: "8px 16px 0", flex: "none" } },
+              h("strong", null, "最新平台推送："),
+              notifications[0].title + " — " + notifications[0].message)
           : null,
         h(
           "nav",
