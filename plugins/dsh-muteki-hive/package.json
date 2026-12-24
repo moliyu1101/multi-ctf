@@ -1,6 +1,6 @@
 {
   "name": "dsh-muteki-hive",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Muteki Hive 协同蜂群插件（DeepSeek Harness Desktop）：内置 22 个 hive_* 工具、双向平台实时推送（出 Flag 自动停机 / 平台指令直达终端）、一键自动加入、比赛证据对话导出。",
   "type": "module",
   "main": "./index.js",
@@ -43,7 +43,7 @@
     "manifestVersion": 1,
     "id": "dsh-muteki-hive",
     "name": "Muteki Hive 协同蜂群",
-    "version": "2.2.0",
+    "version": "2.2.1",
     "repo": "https://github.com/moliyu1101/multi-ctf",
     "permissions": [
       "network",

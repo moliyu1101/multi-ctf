@@ -205,6 +205,7 @@
       </div>
       <span class="spacer"></span>
       <button id="btn-copy-prompt" class="sm primary">📋 开工口令</button>
+      <button id="btn-export-ev" class="sm">📥 导出证据</button>
       <button id="btn-edit-ch" class="sm">更新靶机 / Hint</button>
       <button id="btn-orchestrate" class="sm accent">🧠 动态编排</button>
       <button id="btn-new-intent" class="sm">+ 新建任务</button>
@@ -1322,7 +1323,188 @@
     copyText(text, '智能体开工口令');
   }
 
+  function downloadBlob(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function sanitizeFilename(raw) {
+    return String(raw || 'challenge').trim().replace(/[\\/:*?"<>|\s]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 64) || 'challenge';
+  }
+
+  function buildWebEvidence(summary, transcripts) {
+    const c = (summary && summary.challenge) || {};
+    const r = (summary && summary.run) || {};
+    const parts = Array.isArray(summary && summary.participants) ? summary.participants : [];
+    const facts = Array.isArray(summary && summary.facts) ? summary.facts : [];
+    const dead = Array.isArray(summary && summary.dead_ends) ? summary.dead_ends : [];
+    const intents = Array.isArray(summary && summary.intents) ? summary.intents : [];
+    const dirs = Array.isArray(summary && summary.directives) ? summary.directives : [];
+    const atts = Array.isArray(summary && summary.attachments) ? summary.attachments : [];
+    const sseRows = Array.from(document.querySelectorAll('#d-events .ev')).map((el) => el.textContent.trim()).filter(Boolean).reverse();
+    const exportedAt = new Date().toISOString();
+    const flags = (r.confirmed_flags && r.confirmed_flags.length) ? r.confirmed_flags : (r.flags || []);
+
+    const jsonBundle = {
+      schema: 'muteki-hive-web-evidence-v1',
+      exported_at: exportedAt,
+      challenge: {
+        name: c.name || '',
+        challenge_key: c.challenge_key || '',
+        run_id: r.run_id || c.run_id || '',
+        category: c.category || '',
+        target: c.target || '',
+        status: r.status || c.status || '',
+        solved: Boolean(r.solved),
+        confirmed_flags: flags,
+        candidate_flags: r.candidate_flags || [],
+        rejected_flags: r.rejected_flags || [],
+        created_at: c.created_at || null,
+        solved_at: c.solved_at || null,
+      },
+      participants: parts,
+      facts,
+      dead_ends: dead,
+      intents,
+      directives: dirs,
+      attachments: atts,
+      terminal_transcripts: transcripts,
+      live_event_log: sseRows,
+    };
+
+    const lines = [
+      `# CTF 解题证据记录：${c.name || c.challenge_key || '未命名题目'}`,
+      '',
+      '## 元数据',
+      '',
+      '| 字段 | 值 |',
+      '| --- | --- |',
+      `| 题目名称 | ${c.name || '-'} |`,
+      `| challenge_key | \`${c.challenge_key || '-'}\` |`,
+      `| run_id | \`${r.run_id || c.run_id || '-'}\` |`,
+      `| 类别 / 状态 | ${c.category || '-'} / ${r.status || c.status || '-'} |`,
+      `| 目标地址 | \`${c.target || '-'}\` |`,
+      `| 已确认 Flag | ${flags.map((f) => `\`${f}\``).join(', ') || '（暂无）'} |`,
+      `| 开题时间 | ${c.created_at ? new Date(c.created_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '-'} |`,
+      `| 解出时间 | ${c.solved_at ? new Date(c.solved_at * 1000).toLocaleString('zh-CN', { hour12: false }) : '-'} |`,
+      `| 导出时间 | ${new Date().toLocaleString('zh-CN', { hour12: false })} |`,
+      `| 已合并终端对话份数 | ${transcripts.length} |`,
+      '',
+    ];
+
+    if (parts.length) {
+      lines.push('## 协同终端与交接', '');
+      parts.forEach((p) => {
+        lines.push(`- **${p.agent_label || p.worker_id}** (\`${p.engine || 'ext'}\`, ${p.node || '-'}, 状态: ${p.status || '-'})`);
+        if (p.progress && p.progress.summary) lines.push(`  - 进度: ${p.progress.summary}`);
+        if (p.handoff) lines.push(`  - 交接: ${p.handoff}`);
+      });
+      lines.push('');
+    }
+
+    if (facts.length) {
+      lines.push('## 共享黑板事实链', '');
+      facts.forEach((f) => {
+        lines.push(`### ${f.fact_id || f.id || 'fact'}: ${f.title || ''}`);
+        if (f.content) lines.push('', f.content);
+        lines.push('');
+      });
+    }
+
+    if (dead.length) {
+      lines.push('## 已排除死路', '');
+      dead.forEach((d) => lines.push(`- ${d.reason || d.tested || JSON.stringify(d)}`));
+      lines.push('');
+    }
+
+    if (intents.length) {
+      lines.push('## 任务编排 DAG', '');
+      intents.forEach((it) => lines.push(`- \`${it.intent_id || it.id || '?'}\` [${it.status || 'open'}] ${it.direction || it.goal || ''}`));
+      lines.push('');
+    }
+
+    if (dirs.length) {
+      lines.push('## 平台双向指令记录', '');
+      dirs.forEach((d) => lines.push(`- [${d.action || 'message'}] ${d.from || 'captain'} → ${d.target_label || d.target_worker_id || '全体'}: ${d.message || ''}`));
+      lines.push('');
+    }
+
+    if (transcripts.length) {
+      lines.push('## 各终端完整对话记录（自动合并）', '');
+      transcripts.forEach((tr) => {
+        lines.push(`### 📄 ${tr.filename}`, '', tr.content.trim(), '');
+      });
+    } else {
+      lines.push('## 各终端完整对话记录', '', '（暂未检测到已上传的终端对话文件。可在 DSH 插件点击「☁️ 同步对话」或等出 Flag 自动同步后再次导出。）', '');
+    }
+
+    if (sseRows.length) {
+      lines.push('## 当前页面实时战术日志', '', '```text', ...sseRows, '```', '');
+    }
+
+    const base = `${sanitizeFilename(c.name || c.challenge_key)}-${exportedAt.slice(0, 10)}-evidence`;
+    return { base, markdown: lines.join('\n').trimEnd() + '\n', json: JSON.stringify(jsonBundle, null, 2) + '\n' };
+  }
+
+  async function showExportModal() {
+    if (!state.summary) { toast('题目详情尚未加载', true); return; }
+    const sum = state.summary;
+    const c = sum.challenge || {};
+    const atts = Array.isArray(sum.attachments) ? sum.attachments : [];
+    const trAtts = atts.filter((a) => /^transcript-.*\.(md|txt)$/i.test(String(a.filename || a.name || '')));
+    openModal(`
+      <div class="modal-h"><h3>📥 导出解题证据与对话 · ${esc(c.name || c.challenge_key || '')}</h3><button class="sm" id="ev-close">✕</button></div>
+      <div class="modal-b">
+        <div id="ev-status" class="muted" style="font-size:12.5px;margin-bottom:8px">正在合并黑板证据与已上传的终端对话（检测到 ${trAtts.length} 份）…</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <button class="sm primary" id="ev-dl-md" disabled>⬇ 下载 Markdown (.md)</button>
+          <button class="sm" id="ev-dl-json" disabled>⬇ 下载 JSON (.json)</button>
+          <button class="sm" id="ev-copy-md" disabled>📋 复制 Markdown</button>
+        </div>
+        <textarea id="ev-preview" readonly style="width:100%;min-height:280px;font-family:var(--mono);font-size:12px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);resize:vertical"></textarea>
+      </div>
+    `, async (root) => {
+      root.querySelector('#ev-close').onclick = closeModal;
+      const transcripts = [];
+      for (const a of trAtts) {
+        const aid = a.id || a.attachment_id || '';
+        const fname = a.filename || a.name || 'transcript.md';
+        if (!aid) continue;
+        try {
+          const url = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
+          const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token } });
+          if (res.ok) {
+            transcripts.push({ attachment_id: aid, filename: fname, content: await res.text() });
+          }
+        } catch (e) {}
+      }
+      const ev = buildWebEvidence(sum, transcripts);
+      const stEl = root.querySelector('#ev-status');
+      const prevEl = root.querySelector('#ev-preview');
+      if (!stEl || !prevEl) return;
+      stEl.textContent = transcripts.length
+        ? `已自动合并 ${transcripts.length} 份终端完整对话记录 + 黑板事实/死路/Flag/指令，可直接下载提交比赛证据。`
+        : '当前已包含完整黑板证据链（事实/死路/Flag/任务/指令）。如需合并各终端完整对话，请在 DSH 插件点击「☁️ 同步对话」或等出 Flag 自动同步后重新导出。';
+      prevEl.value = ev.markdown;
+      const dlMd = root.querySelector('#ev-dl-md');
+      const dlJson = root.querySelector('#ev-dl-json');
+      const cpMd = root.querySelector('#ev-copy-md');
+      dlMd.disabled = false; dlJson.disabled = false; cpMd.disabled = false;
+      dlMd.onclick = () => downloadBlob(ev.base + '.md', ev.markdown, 'text/markdown;charset=utf-8');
+      dlJson.onclick = () => downloadBlob(ev.base + '.json', ev.json, 'application/json;charset=utf-8');
+      cpMd.onclick = () => copyText(ev.markdown, '证据 Markdown');
+    }, true);
+  }
+
   $('btn-copy-prompt').onclick = () => { if (state.summary) showStartPromptModal(state.summary.challenge); else toast('题目详情尚未加载', true); };
+  $('btn-export-ev').onclick = showExportModal;
   $('btn-delete-ch').onclick = async () => {
     const c = state.summary && state.summary.challenge; if (!c) return;
     if (!confirm(`确定删除题目《${c.name}》(${c.challenge_key}) 及其关联记录吗？`)) return;

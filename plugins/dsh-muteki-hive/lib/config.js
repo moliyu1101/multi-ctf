@@ -14,6 +14,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   autoInjectPrompt: true,
   autoStopOnSolved: true,
   notifyOnCandidateFlag: true,
+  autoUploadTranscript: true,
   timeoutMs: 30000,
 });
 
@@ -144,6 +145,13 @@ export function loadConfig(opts = {}) {
         ? overrides.notifyOnCandidateFlag
         : DEFAULT_CONFIG.notifyOnCandidateFlag;
 
+  const autoUploadTranscript =
+    typeof fileData.autoUploadTranscript === "boolean"
+      ? fileData.autoUploadTranscript
+      : typeof overrides.autoUploadTranscript === "boolean"
+        ? overrides.autoUploadTranscript
+        : DEFAULT_CONFIG.autoUploadTranscript;
+
   const agentLabel = String(
     fileData.agentLabel ?? overrides.agentLabel ?? env.HIVE_AGENT_LABEL ?? "",
   ).trim().slice(0, 64);
@@ -168,6 +176,7 @@ export function loadConfig(opts = {}) {
     autoInjectPrompt,
     autoStopOnSolved,
     notifyOnCandidateFlag,
+    autoUploadTranscript,
     timeoutMs,
     configPath,
     configuredFromEnv: {
@@ -201,6 +210,10 @@ export function saveConfig(patch = {}, opts = {}) {
       typeof existing.notifyOnCandidateFlag === "boolean"
         ? existing.notifyOnCandidateFlag
         : DEFAULT_CONFIG.notifyOnCandidateFlag,
+    autoUploadTranscript:
+      typeof existing.autoUploadTranscript === "boolean"
+        ? existing.autoUploadTranscript
+        : DEFAULT_CONFIG.autoUploadTranscript,
     timeoutMs: clampTimeoutMs(existing.timeoutMs ?? DEFAULT_CONFIG.timeoutMs),
   };
 
@@ -229,6 +242,9 @@ export function saveConfig(patch = {}, opts = {}) {
   }
   if (typeof patch.notifyOnCandidateFlag === "boolean") {
     next.notifyOnCandidateFlag = patch.notifyOnCandidateFlag;
+  }
+  if (typeof patch.autoUploadTranscript === "boolean") {
+    next.autoUploadTranscript = patch.autoUploadTranscript;
   }
   if (patch.timeoutMs !== undefined) {
     next.timeoutMs = clampTimeoutMs(patch.timeoutMs);
@@ -267,6 +283,7 @@ export function sanitizeConfig(cfg) {
     autoInjectPrompt: Boolean(safe.autoInjectPrompt),
     autoStopOnSolved: safe.autoStopOnSolved !== false,
     notifyOnCandidateFlag: safe.notifyOnCandidateFlag !== false,
+    autoUploadTranscript: safe.autoUploadTranscript !== false,
     timeoutMs: clampTimeoutMs(safe.timeoutMs),
     configPath: String(safe.configPath ?? ""),
   };

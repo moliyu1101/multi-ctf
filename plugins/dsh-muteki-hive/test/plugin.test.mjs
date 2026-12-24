@@ -207,8 +207,15 @@ describe("lib/hive-client.js & index.js integration", () => {
           directive: { directive_id: "dir_1", run_id: "run_01", from: "txy", ...body },
         });
       }
-      if (url.pathname === "/api/hive/v1/challenges/web%3Aez-ssti/attachments") {
+      if (url.pathname === "/api/hive/v1/challenges/web%3Aez-ssti/attachments" && req.method === "GET") {
         return send(200, { attachments: [{ filename: "app.py", size: 1234 }] });
+      }
+      if (url.pathname === "/api/hive/v1/challenges/web%3Aez-ssti/attachments" && req.method === "POST") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        const filename = url.searchParams.get("filename") || "transcript.md";
+        return send(200, { ok: true, id: "att_tx_1", filename, size: bodyText.length });
       }
       if (url.pathname === "/api/hive/v1/runs/run_01/orchestrate" && req.method === "POST") {
         return send(200, { ok: true, added: 1 });
@@ -509,6 +516,20 @@ describe("lib/hive-client.js & index.js integration", () => {
         assert.equal(joinFallback.dispatchMethod, "agent.followup");
         assert.equal(dispatchedFollowups.length, 1);
         assert.equal(dispatchedFollowups[0].sid, "sess-beta");
+
+        // Upload transcript to Hive platform attachments
+        const upRes = await fetch(`${uiBase}/muteki-hive/upload-transcript`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-dsh-csrf": csrf },
+          body: JSON.stringify({
+            sessionId: "sess-alpha",
+            runId: "run_01",
+            challengeKey: "web:ez-ssti",
+          }),
+        }).then((r) => r.json());
+        assert.equal(upRes.ok, true);
+        assert.match(upRes.filename, /^transcript-.*\.md$/);
+        assert.equal(upRes.attachment.id, "att_tx_1");
 
         // Direct tool execution through registered Cordis tool
         const who = await tools.get("hive_whoami").execute({}, { session: { id: "win-a" } });

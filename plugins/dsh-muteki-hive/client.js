@@ -367,6 +367,10 @@ window.__ModuleLoader__.load({
       var cfgCandNotify = cfgCandNotifyPair[0];
       var setCfgCandNotify = cfgCandNotifyPair[1];
 
+      var cfgAutoUploadPair = useState(true);
+      var cfgAutoUpload = cfgAutoUploadPair[0];
+      var setCfgAutoUpload = cfgAutoUploadPair[1];
+
       var dirTargetPair = useState("");
       var dirTarget = dirTargetPair[0];
       var setDirTarget = dirTargetPair[1];
@@ -447,6 +451,7 @@ window.__ModuleLoader__.load({
               setCfgPrompt(data.config.autoInjectPrompt !== false);
               setCfgAutoStop(data.config.autoStopOnSolved !== false);
               setCfgCandNotify(data.config.notifyOnCandidateFlag !== false);
+              setCfgAutoUpload(data.config.autoUploadTranscript !== false);
               setFormInited(true);
             }
             if (Array.isArray(data.notifications) && data.notifications.length > 0) {
@@ -609,6 +614,7 @@ window.__ModuleLoader__.load({
           autoInjectPrompt: cfgPrompt,
           autoStopOnSolved: cfgAutoStop,
           notifyOnCandidateFlag: cfgCandNotify,
+          autoUploadTranscript: cfgAutoUpload,
         };
         if (clearToken) payload.clearToken = true;
         else if (cfgToken.trim()) payload.token = cfgToken.trim();
@@ -682,6 +688,21 @@ window.__ModuleLoader__.load({
         a.click();
         document.body.removeChild(a);
         notify("正在导出证据 (" + (format === "json" ? "JSON" : "Markdown") + ")…", false);
+      }
+
+      function handleUploadTranscript(ch) {
+        apiPost("upload-transcript", {
+          sessionId: effectiveSessionId,
+          runId: (ch && ch.run_id) || (binding && binding.runId) || "",
+          challengeKey: (ch && challengeKeyOf(ch)) || (binding && binding.challengeKey) || "",
+        }).then(function (res) {
+          if (res && res.ok) {
+            notify("已同步对话到网页端：" + res.filename + " (" + res.eventCount + " 条)", false);
+            if (ch && expandedKey === challengeKeyOf(ch)) loadDetail(ch);
+          } else {
+            notify((res && res.error) || "同步对话失败", true);
+          }
+        });
       }
 
       function handleExportSave(format, ch) {
@@ -881,6 +902,11 @@ window.__ModuleLoader__.load({
               disabled: isBusy,
               onClick: function () { loadDetail(ch); },
             }, "刷新详情"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              onClick: function () { handleUploadTranscript(ch); },
+            }, "☁️ 同步对话"),
             h("button", {
               type: "button",
               className: "mh-btn is-sm",
@@ -1143,7 +1169,14 @@ window.__ModuleLoader__.load({
                   checked: cfgCandNotify,
                   onChange: function (e) { setCfgCandNotify(e.target.checked); },
                 }),
-                "队友交候选 Flag 实时提醒")),
+                "队友交候选 Flag 实时提醒"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgAutoUpload,
+                  onChange: function (e) { setCfgAutoUpload(e.target.checked); },
+                }),
+                "解出/离开时自动同步对话到网页端")),
             h("div", { className: "mh-row", style: { paddingTop: "4px" } },
               h("button", {
                 type: "button",
@@ -1259,6 +1292,14 @@ window.__ModuleLoader__.load({
                   : h("span", { className: "mh-muted" }, "尚未加入任何题目"),
               ),
               h("div", { className: "mh-row" },
+                binding
+                  ? h("button", {
+                      type: "button",
+                      className: "mh-btn is-sm",
+                      title: "将本会话完整对话上传到网页端「导出证据」汇总",
+                      onClick: function () { handleUploadTranscript({ run_id: binding.runId, challenge_key: binding.challengeKey }); },
+                    }, "☁️ 同步对话")
+                  : null,
                 h("button", {
                   type: "button",
                   className: "mh-btn is-sm",

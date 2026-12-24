@@ -420,6 +420,37 @@ export function createHiveClient(getConfig, opts = {}) {
     );
   }
 
+  async function uploadAttachment(
+    challengeKey,
+    filename,
+    content,
+    contentType = "text/markdown; charset=utf-8",
+    timeoutMs = 20000,
+  ) {
+    const cfg = resolveConfig();
+    assertReady(cfg);
+    const body = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    const url = `${cfg.url}/api/hive/v1/challenges/${encodeURIComponent(challengeKey)}/attachments?filename=${encodeURIComponent(filename)}`;
+    const res = await fetchWithRetry(
+      url,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${cfg.token}`,
+          "content-type": contentType,
+          accept: "application/json",
+        },
+        body,
+      },
+      timeoutMs,
+    );
+    const data = await readResponseJson(res);
+    if (!res.ok) {
+      throw formatHttpError(res, data, `POST attachments (${filename})`);
+    }
+    return data;
+  }
+
   async function publishChallenge(payload, timeoutMs = 20000) {
     return restRequest("POST", "/api/hive/v1/challenges", {
       auth: true,
@@ -572,6 +603,7 @@ export function createHiveClient(getConfig, opts = {}) {
     listChallenges,
     getRunSummary,
     listAttachments,
+    uploadAttachment,
     publishChallenge,
     orchestrateRun,
     deleteChallenge,

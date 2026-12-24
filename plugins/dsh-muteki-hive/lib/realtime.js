@@ -64,6 +64,7 @@ export function createRealtimeBridge({
   getConfig,
   dispatchMessage,
   cancelSession,
+  onSolvedTranscriptSync,
   pollIntervalMs = DEFAULT_POLL_MS,
   enableSse = true,
   stopDelayMs = 150,
@@ -145,6 +146,9 @@ export function createRealtimeBridge({
           flag,
         });
 
+        if (cfg.autoUploadTranscript !== false && typeof onSolvedTranscriptSync === "function") {
+          Promise.resolve(onSolvedTranscriptSync(sessionKey, binding)).catch(() => {});
+        }
         if (cfg.autoStopOnSolved !== false) {
           await safeCancel(sessionKey);
           if (stopDelayMs > 0) await sleep(stopDelayMs);
