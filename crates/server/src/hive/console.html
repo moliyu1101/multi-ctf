@@ -336,8 +336,32 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add('hidden'), 2800);
   }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
   function copyText(text, label) {
-    navigator.clipboard.writeText(text).then(() => toast('已复制 ' + (label || '内容'))).catch(() => toast('复制失败，请手动选中', true));
+    const msg = '已复制 ' + (label || '内容');
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(() => toast(msg)).catch(() => {
+        if (fallbackCopy(text)) toast(msg);
+        else toast('复制失败，请手动选中', true);
+      });
+      return;
+    }
+    if (fallbackCopy(text)) toast(msg);
+    else toast('复制失败，请手动选中', true);
   }
   function setStatus(text, cls) { const el = $('status'); el.textContent = text; el.className = 'status' + (cls ? ' ' + cls : ''); }
 
@@ -1275,7 +1299,30 @@
   $('btn-guide').onclick = showGuideModal;
   $('btn-edit-ch').onclick = showEditModal;
   $('btn-new-intent').onclick = showNewIntentModal;
-  $('btn-copy-prompt').onclick = () => { if (state.summary) copyText(agentStartPrompt(state.summary.challenge), '智能体开工口令'); };
+  function showStartPromptModal(c) {
+    if (!c) { toast('题目详情尚未加载，请稍后再试', true); return; }
+    const text = agentStartPrompt(c);
+    openModal(`
+      <div class="modal-h"><h3>📋 智能体开工口令 · ${esc(c.name || c.challenge_key || '')}</h3><button class="sm" id="sp-close">✕</button></div>
+      <div class="modal-b">
+        <div class="muted" style="font-size:12.5px;margin-bottom:8px">把下面口令发给 Claude Code / Codex / 未装自动加入功能的终端；DSH 插件用户可直接点题目上的「让本会话加入」。</div>
+        <textarea id="sp-text" readonly style="width:100%;min-height:130px;font-family:var(--mono);font-size:12.5px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);resize:vertical"></textarea>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button class="sm primary" id="sp-copy">📋 一键复制</button>
+          <button class="sm" id="sp-select">全选</button>
+        </div>
+      </div>
+    `, (root) => {
+      const ta = root.querySelector('#sp-text');
+      ta.value = text;
+      root.querySelector('#sp-close').onclick = closeModal;
+      root.querySelector('#sp-copy').onclick = () => copyText(text, '智能体开工口令');
+      root.querySelector('#sp-select').onclick = () => { ta.focus(); ta.select(); };
+    });
+    copyText(text, '智能体开工口令');
+  }
+
+  $('btn-copy-prompt').onclick = () => { if (state.summary) showStartPromptModal(state.summary.challenge); else toast('题目详情尚未加载', true); };
   $('btn-delete-ch').onclick = async () => {
     const c = state.summary && state.summary.challenge; if (!c) return;
     if (!confirm(`确定删除题目《${c.name}》(${c.challenge_key}) 及其关联记录吗？`)) return;
