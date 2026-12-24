@@ -14,13 +14,13 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
-const VERSION = "2.4.0";
+const VERSION = "2.5.0";
 const VALID_STRATEGIES = ["least_bees", "unassigned_first", "oldest", "newest"];
 const VALID_RUNNERS = ["claude", "codex", "custom"];
 const MCP_PROTOCOL_VERSION = "2025-03-26";
-const MAX_LOG_CHARS = 512 * 1024;
+const MAX_LOG_CHARS = 2 * 1024 * 1024;
 const EVENT_POLL_MS = 4000;
-const TRANSCRIPT_RE = /^transcript-.*\.(md|txt)$/i;
+const TRANSCRIPT_RE = /^(transcript-.*\.(md|txt)|reasoning-log-.*\.(jsonl|json))$/i;
 
 function printHelp() {
   console.log(`Muteki Hive Headless Auto-Pilot Runner v${VERSION}
@@ -369,21 +369,21 @@ class HiveApi {
     return downloaded;
   }
 
-  async uploadTranscript(challengeKey, filename, text) {
+  async uploadTranscript(challengeKey, filename, text, contentType = "text/markdown; charset=utf-8") {
     const res = await fetch(
       `${this.url}/api/hive/v1/challenges/${encodeURIComponent(challengeKey)}/attachments?filename=${encodeURIComponent(filename)}`,
       {
         method: "POST",
         headers: {
           authorization: `Bearer ${this.token}`,
-          "content-type": "text/markdown; charset=utf-8",
+          "content-type": contentType,
           accept: "application/json",
         },
         body: Buffer.from(text, "utf8"),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(60000),
       },
     );
-    if (!res.ok) throw new Error(`upload transcript HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`upload log HTTP ${res.status}`);
     return readJsonSafe(res);
   }
 }
@@ -476,6 +476,9 @@ async function main() {
 
   function appendLog(slot, chunk) {
     const s = String(chunk || "");
+    if (slot.logStream) {
+      try { slot.logStream.write(s); } catch {}
+    }
     slot.output += s;
     if (slot.output.length > MAX_LOG_CHARS) {
       slot.output = slot.output.slice(slot.output.length - MAX_LOG_CHARS);
@@ -489,8 +492,17 @@ async function main() {
       clearInterval(slot.pollTimer);
       slot.pollTimer = null;
     }
+    if (slot.logStream) {
+      await new Promise((resolve) => slot.logStream.end(resolve));
+      slot.logStream = null;
+    }
     activeSlots.delete(slot.challengeKey);
     lastAction = `released ${slot.challengeKey} (${reason})`;
+
+    let fullRaw = slot.output;
+    if (slot.rawLogPath && fs.existsSync(slot.rawLogPath)) {
+      try { fullRaw = fs.readFileSync(slot.rawLogPath, "utf8"); } catch {}
+    }
 
     const ts = new Date().toISOString();
     const transcript = [
@@ -507,13 +519,49 @@ async function main() {
       "## Output",
       "",
       "```text",
-      slot.output.trim() || "(no output captured)",
+      fullRaw.trim() || "(no output captured)",
       "```",
       "",
     ].join("\n");
-    const filename = `transcript-${safeSegment(opts.label, 24)}-${safeSegment(slot.slotTag, 12)}.md`;
-    await api.uploadTranscript(slot.challengeKey, filename, transcript).catch((err) => {
+    const tag = `${safeSegment(opts.label, 24)}-${safeSegment(slot.slotTag, 12)}`;
+    const mdFilename = `transcript-${tag}.md`;
+    const jsonlFilename = `reasoning-log-${tag}.jsonl`;
+
+    // Build complete valid JSONL reasoning log wrapping raw stream output
+    const jsonlLines = [
+      JSON.stringify({
+        type: "hive/autopilot-manifest",
+        version: VERSION,
+        node_id: opts.nodeId,
+        label: opts.label,
+        runner: opts.runner,
+        challenge_key: slot.challengeKey,
+        challenge_name: slot.challengeName,
+        run_id: slot.runId,
+        reason,
+        started_at: new Date(slot.startedAt).toISOString(),
+        ended_at: ts,
+      }),
+    ];
+    for (const rawLine of fullRaw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      try {
+        JSON.parse(trimmed);
+        jsonlLines.push(trimmed);
+      } catch {
+        jsonlLines.push(JSON.stringify({ type: "autopilot/output", text: rawLine }));
+      }
+    }
+    const jsonlBody = `${jsonlLines.join("\n")}\n`;
+    const jsonlSha = crypto.createHash("sha256").update(jsonlBody, "utf8").digest("hex");
+    const finalJsonl = `${jsonlBody}${JSON.stringify({ type: "hive/integrity", algorithm: "sha256", sha256: jsonlSha })}\n`;
+
+    await api.uploadTranscript(slot.challengeKey, mdFilename, transcript, "text/markdown; charset=utf-8").catch((err) => {
       log(`Transcript upload failed for ${slot.challengeKey}: ${err.message}`);
+    });
+    await api.uploadTranscript(slot.challengeKey, jsonlFilename, finalJsonl, "application/x-ndjson; charset=utf-8").catch((err) => {
+      log(`Reasoning JSONL upload failed for ${slot.challengeKey}: ${err.message}`);
     });
     await api.callTool(slot.sessionId, "hive_leave", { handoff: `autopilot ended: ${reason}` }).catch(() => null);
     if (reason !== "solved" && reason !== "shutdown") {
@@ -629,9 +677,11 @@ async function main() {
         ),
         { encoding: "utf8", mode: 0o600 },
       );
+      const hasOutputFmt = extraArgs.some((a) => a === "--output-format" || a.startsWith("--output-format="));
+      const claudeFmtArgs = hasOutputFmt ? [] : ["--output-format", "stream-json", "--verbose"];
       child = spawn(
         "claude",
-        ["-p", promptText, "--mcp-config", mcpCfgPath, "--dangerously-skip-permissions", ...extraArgs],
+        ["-p", promptText, "--mcp-config", mcpCfgPath, "--dangerously-skip-permissions", ...claudeFmtArgs, ...extraArgs],
         { cwd: workDir, env, stdio: ["ignore", "pipe", "pipe"] },
       );
     } else if (opts.runner === "codex") {
@@ -649,6 +699,9 @@ async function main() {
       });
     }
 
+    const rawLogPath = path.join(workDir, "raw-output.log");
+    const logStream = fs.createWriteStream(rawLogPath, { flags: "w", encoding: "utf8" });
+
     const slot = {
       challengeKey: ck,
       challengeName: name,
@@ -657,6 +710,8 @@ async function main() {
       sessionId,
       slotTag: crypto.randomBytes(3).toString("hex"),
       workDir,
+      rawLogPath,
+      logStream,
       startedAt: Date.now(),
       lastEventId: 0,
       output: "",

@@ -4,11 +4,13 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { after, before, describe, test } from "node:test";
 
 import { apply as applyPlugin } from "../index.js";
 import { createAutopilotEngine, rankCandidateChallenges } from "../lib/autopilot.js";
 import {
+  isTranscriptFilename,
   pullChallengeAttachments,
   safeFilename,
   splitAttachments,
@@ -21,7 +23,14 @@ import {
   sanitizeConfig,
   saveConfig,
 } from "../lib/config.js";
-import { buildEvidenceBundle, renderEvidenceMarkdown } from "../lib/export.js";
+import {
+  buildEvidenceBundle,
+  decompressMultiFrameZstd,
+  normalizeSessionEvents,
+  renderEvidenceJsonl,
+  renderEvidenceMarkdown,
+  saveEvidenceBundleToDisk,
+} from "../lib/export.js";
 import { createHiveClient } from "../lib/hive-client.js";
 import { buildHiveSystemPrompt } from "../lib/prompt.js";
 import { createRealtimeBridge } from "../lib/realtime.js";
@@ -670,7 +679,7 @@ describe("lib/hive-client.js & index.js integration", () => {
     assert.equal(bundle.conversation.length, 4);
     assert.match(bundle.integrity.digest, /^[0-9a-f]{64}$/);
     const md = renderEvidenceMarkdown(bundle);
-    assert.match(md, /# CTF 解题证据记录：ez-ssti/);
+    assert.match(md, /# CTF 完整模型推理与解题证据日志：ez-ssti/);
     assert.match(md, /flag\{ev-ok\}/);
     assert.match(md, /RCE ok/);
     assert.match(md, /SQLi not present/);
@@ -979,6 +988,132 @@ describe("lib/autopilot.js", () => {
       assert.equal(cfg.autopilot.maxConcurrent, 3);
 
       engine.dispose();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("lossless reasoning log export v2.5", () => {
+  test("isTranscriptFilename classifies reasoning-log-*.jsonl and transcript-*.md", () => {
+    assert.equal(isTranscriptFilename("reasoning-log-txy-dsh-abcd1234.jsonl"), true);
+    assert.equal(isTranscriptFilename("reasoning-log-node.json"), true);
+    assert.equal(isTranscriptFilename("transcript-txy-dsh.md"), true);
+    assert.equal(isTranscriptFilename("challenge.zip"), false);
+    assert.equal(isTranscriptFilename("pwn"), false);
+  });
+
+  test("decompressMultiFrameZstd decodes concatenated zstd frames", () => {
+    if (typeof zlib.zstdCompressSync !== "function") return;
+    const f1 = zlib.zstdCompressSync(Buffer.from('{"type":"session","id":"s1"}\n'));
+    const f2 = zlib.zstdCompressSync(Buffer.from('{"type":"user/message","seq":1}\n'));
+    const decoded = decompressMultiFrameZstd(Buffer.concat([f1, f2]));
+    const lines = decoded.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].id, "s1");
+    assert.equal(lines[1].seq, 1);
+  });
+
+  test("normalize, render JSONL/MD and save bundle preserve full reasoning, >40KB tool output, subagents and SHA256 integrity", () => {
+    const hugeOut = "X".repeat(42000);
+    const parentEvents = [
+      { type: "session", id: "p1", cwd: "/work", agentPreset: "ctf-solver" },
+      { type: "request/header", seq: 1, data: { header: { config: { provider: "deepseek-account", model: "deepseek-flash", reasoningEffort: "max", maxTokens: 32768 }, tools: [{ name: "shell" }] } } },
+      { type: "request/context", seq: 2, data: { provider: "deepseek-account", model: "deepseek-flash", contextWindow: 1048576 } },
+      { type: "system/message", seq: 3, data: { message: { role: "system", content: [{ type: "text", text: "SYS_SECRET_GUIDELINE" }] } } },
+      { type: "turn/start", seq: 4, data: { turn: 1 } },
+      { type: "step/start", seq: 5, data: { turn: 1, step: 1 } },
+      { type: "user/message", seq: 6, data: { source: { kind: "user" }, content: [{ type: "text", text: "Solve Gitea diffpatch" }] } },
+      {
+        type: "assistant/message",
+        seq: 7,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 500, cacheWriteTokens: 0, totalTokens: 1700 },
+          message: {
+            role: "assistant",
+            content: [
+              { type: "reasoning", text: "DEEP_COT_REASONING_STEP_1" },
+              { type: "tool-call", id: "call_1", name: "shell", arguments: '{"cmd":"curl target"}' },
+            ],
+          },
+        },
+      },
+      { type: "tool/call", seq: 8, data: { turn: 1, step: 1, callId: "call_1", name: "shell", arguments: '{"cmd":"curl target"}' } },
+      { type: "tool/result", seq: 9, data: { turn: 1, step: 1, message: { toolCallId: "call_1", isError: false, content: [{ type: "text", text: hugeOut }] } } },
+      { type: "subagent/catalog", seq: 10, data: { childId: "c1", label: "solver#1", name: "agent-1", mode: "continuable" } },
+    ];
+    const childEvents = [
+      { type: "session", id: "c1", parentSession: "p1", origin: "subagent" },
+      {
+        type: "assistant/message",
+        seq: 1,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 300, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 400 },
+          message: { role: "assistant", content: [{ type: "reasoning", text: "CHILD_SUBAGENT_COT" }, { type: "text", text: "Found flag!" }] },
+        },
+      },
+    ];
+
+    const norm = normalizeSessionEvents(parentEvents, { truncate: false });
+    assert.equal(norm.modelInfo.model, "deepseek-flash");
+    assert.equal(norm.modelInfo.reasoningEffort, "max");
+    assert.equal(norm.usageSummary.reasoningBlocks, 1);
+    assert.equal(norm.usageSummary.totalTokens, 1700);
+    const asst = norm.timeline.find((t) => t.role === "assistant");
+    assert.equal(asst.reasoning, "DEEP_COT_REASONING_STEP_1");
+    assert.equal(asst.tool_calls.length, 1);
+    const tr = norm.timeline.find((t) => t.role === "tool_result");
+    assert.equal(tr.output.length, 42000);
+
+    const bundle = buildEvidenceBundle({
+      sessionId: "p1",
+      sessionLog: {
+        sessionId: "p1",
+        cwd: "/work",
+        source: "disk",
+        events: parentEvents,
+        subagents: [{ sessionId: "c1", parentSessionId: "p1", label: "solver#1", name: "agent-1", mode: "continuable", cwd: "/work", events: childEvents, subagents: [] }],
+      },
+      summary: { challenge: { name: "Gitea", challenge_key: "web:gitea" }, run: { run_id: "r1", solved: true, confirmed_flags: ["flag{ok}"] } },
+      includeSubagents: true,
+      includeSystem: true,
+      includeRawEvents: true,
+    });
+
+    assert.equal(bundle.usage_summary.total_including_subagents.totalTokens, 2100);
+    assert.equal(bundle.usage_summary.total_including_subagents.reasoningBlocks, 2);
+
+    const jsonl = renderEvidenceJsonl(bundle, { includeSystem: true, includeSubagents: true });
+    const lines = jsonl.trim().split("\n");
+    const parsed = lines.map((l) => JSON.parse(l));
+    const integrity = parsed[parsed.length - 1];
+    assert.equal(integrity.type, "hive/integrity");
+    const bodyText = `${lines.slice(0, -1).join("\n")}\n`;
+    const expectedSha = crypto.createHash("sha256").update(bodyText, "utf8").digest("hex");
+    assert.equal(integrity.sha256, expectedSha);
+    assert.equal(jsonl.includes("DEEP_COT_REASONING_STEP_1"), true);
+    assert.equal(jsonl.includes("CHILD_SUBAGENT_COT"), true);
+    assert.equal(jsonl.includes(hugeOut), true);
+
+    const md = renderEvidenceMarkdown(bundle, { includeSystem: true, includeSubagents: true });
+    assert.equal(md.includes("DEEP_COT_REASONING_STEP_1"), true);
+    assert.equal(md.includes("CHILD_SUBAGENT_COT"), true);
+    assert.equal(md.includes("SYS_SECRET_GUIDELINE"), true);
+    assert.equal(md.includes("2100"), true);
+    assert.equal(md.includes(hugeOut), true);
+
+    const dir = makeTempDir();
+    try {
+      const saved = saveEvidenceBundleToDisk({ bundle, dshHome: dir, includeSystem: true, includeSubagents: true });
+      assert.equal(saved.files.length, 4);
+      const sumContent = fs.readFileSync(path.join(saved.dir, "SHA256SUMS.txt"), "utf8");
+      for (const f of saved.files.slice(0, 3)) {
+        assert.equal(sumContent.includes(`${f.sha256}  ${f.filename}`), true);
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

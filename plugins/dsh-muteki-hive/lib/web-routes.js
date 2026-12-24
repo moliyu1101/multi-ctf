@@ -9,12 +9,16 @@ import {
 import { saveConfig, sanitizeConfig } from "./config.js";
 import {
   buildEvidenceBundle,
+  listLocalSessions,
   readSessionLog,
+  renderEvidenceJsonl,
   renderEvidenceMarkdown,
+  saveEvidenceBundleToDisk,
   saveEvidenceToDisk,
 } from "./export.js";
 
-const PLUGIN_VERSION = "2.4.0";
+const PLUGIN_VERSION = "2.5.0";
+const MAX_UPLOAD_SAFE_BYTES = 45 * 1024 * 1024;
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_UPLOAD_BYTES = 52 * 1024 * 1024;
 const ROUTE_PREFIX = "/muteki-hive";
@@ -314,17 +318,29 @@ export function buildAutoKickoffMessage({ challengeName, challengeKey, joinResul
   return lines.join("\n");
 }
 
-export async function uploadSessionTranscript({ ctx, client, getConfig, sessionId, runId, challengeKey }) {
+export async function uploadSessionTranscript({
+  ctx,
+  client,
+  getConfig,
+  sessionId,
+  runId,
+  challengeKey,
+  includeSubagents = true,
+  includeSystem = true,
+  dshHome,
+}) {
   const sid = String(sessionId || "").trim();
   const binding = sid && typeof client.getSessionBinding === "function"
     ? client.getSessionBinding(sid)
     : null;
   const effRunId = String(runId || binding?.runId || "").trim();
   const effKey = String(challengeKey || binding?.challengeKey || "").trim();
-  if (!effKey) throw new Error("缺少 challengeKey，无法同步对话到平台");
+  if (!effKey) throw new Error("缺少 challengeKey，无法同步日志到平台");
 
   const [sessionLog, summary] = await Promise.all([
-    sid ? readSessionLog(ctx, sid) : Promise.resolve({ sessionId: "", header: null, cwd: "", events: [] }),
+    sid
+      ? readSessionLog(ctx, sid, { dshHome, includeSubagents })
+      : Promise.resolve({ sessionId: "", header: null, cwd: "", events: [], subagents: [] }),
     effRunId ? client.getRunSummary(effRunId, 10000).catch(() => null) : Promise.resolve(null),
   ]);
   const bundle = buildEvidenceBundle({
@@ -333,6 +349,9 @@ export async function uploadSessionTranscript({ ctx, client, getConfig, sessionI
     binding,
     summary,
     challengeKey: effKey,
+    includeSubagents,
+    includeSystem,
+    includeRawEvents: true,
   });
   const cfg = typeof getConfig === "function" ? getConfig() : {};
   const labelRaw = String(cfg?.agentLabel || binding?.workerId || "dsh")
@@ -340,15 +359,50 @@ export async function uploadSessionTranscript({ ctx, client, getConfig, sessionI
     .replace(/[^A-Za-z0-9_.-]+/g, "-")
     .slice(0, 24) || "dsh";
   const shortSid = (sid || "session").replace(/[^A-Za-z0-9_-]+/g, "").slice(-8) || "local";
-  const filename = `transcript-${labelRaw}-${shortSid}.md`;
-  const markdown = renderEvidenceMarkdown(bundle);
-  const uploaded = await client.uploadAttachment(effKey, filename, markdown, "text/markdown; charset=utf-8");
+  const mdFilename = `transcript-${labelRaw}-${shortSid}.md`;
+  const jsonlFilename = `reasoning-log-${labelRaw}-${shortSid}.jsonl`;
+
+  const markdown = renderEvidenceMarkdown(bundle, { includeSystem, includeSubagents });
+  let jsonl = renderEvidenceJsonl(bundle, { includeSystem, includeSubagents });
+  let strippedSchemas = false;
+  if (Buffer.byteLength(jsonl, "utf8") > MAX_UPLOAD_SAFE_BYTES) {
+    jsonl = renderEvidenceJsonl(bundle, {
+      includeSystem,
+      includeSubagents,
+      stripToolSchemas: true,
+    });
+    strippedSchemas = true;
+  }
+
+  const mdUploaded = await client.uploadAttachment(
+    effKey,
+    mdFilename,
+    markdown,
+    "text/markdown; charset=utf-8",
+    60000,
+  );
+  const jsonlUploaded = await client.uploadAttachment(
+    effKey,
+    jsonlFilename,
+    jsonl,
+    "application/x-ndjson; charset=utf-8",
+    90000,
+  );
+
+  const tot = bundle.usage_summary?.total_including_subagents || bundle.usage_summary?.primary || {};
   return {
     ok: true,
-    filename,
+    filename: mdFilename,
+    jsonlFilename,
+    strippedSchemas,
     eventCount: bundle.conversation?.length || 0,
+    reasoningBlocks: Number(tot.reasoningBlocks || 0),
+    subagentCount: Number(bundle.local_session?.subagent_count || 0),
+    totalTokens: Number(tot.totalTokens || 0),
     integrity: bundle.integrity,
-    attachment: uploaded,
+    attachment: mdUploaded,
+    jsonlAttachment: jsonlUploaded,
+    attachments: [mdUploaded, jsonlUploaded],
   };
 }
 
@@ -876,7 +930,10 @@ export function registerHiveWebRoutes(ctx, deps) {
   }
 
   async function buildExportPayload(params) {
-    const format = String(params.format || "md").toLowerCase() === "json" ? "json" : "md";
+    const rawFmt = String(params.format || "md").toLowerCase();
+    const format = rawFmt === "jsonl" ? "jsonl" : rawFmt === "json" ? "json" : "md";
+    const includeSubagents = params.includeSubagents !== false && params.includeSubagents !== "0" && params.includeSubagents !== "false";
+    const includeSystem = params.includeSystem !== false && params.includeSystem !== "0" && params.includeSystem !== "false";
     const sessionId = String(params.sessionId || "").trim() || resolveFallbackSessionId(ctx);
     const binding = sessionId && typeof client.getSessionBinding === "function"
       ? client.getSessionBinding(sessionId)
@@ -885,7 +942,9 @@ export function registerHiveWebRoutes(ctx, deps) {
     const challengeKey = String(params.challengeKey || binding?.challengeKey || "").trim();
 
     const [sessionLog, summary] = await Promise.all([
-      sessionId ? readSessionLog(ctx, sessionId) : Promise.resolve({ sessionId: "", header: null, cwd: "", events: [] }),
+      sessionId
+        ? readSessionLog(ctx, sessionId, { dshHome: configOpts.dshHome, includeSubagents })
+        : Promise.resolve({ sessionId: "", header: null, cwd: "", events: [], subagents: [] }),
       runId ? client.getRunSummary(runId, 10000).catch(() => null) : Promise.resolve(null),
     ]);
 
@@ -895,13 +954,33 @@ export function registerHiveWebRoutes(ctx, deps) {
       binding,
       summary,
       challengeKey,
+      includeSubagents,
+      includeSystem,
+      includeRawEvents: true,
     });
-    const content = format === "json"
-      ? `${JSON.stringify(bundle, null, 2)}\n`
-      : renderEvidenceMarkdown(bundle);
-    const ext = format === "json" ? "json" : "md";
-    const filename = `${bundle.suggested_basename}-evidence.${ext}`;
-    return { format, filename, content, bundle };
+    const content = format === "jsonl"
+      ? renderEvidenceJsonl(bundle, { includeSystem, includeSubagents })
+      : format === "json"
+        ? `${JSON.stringify(bundle, null, 2)}\n`
+        : renderEvidenceMarkdown(bundle, { includeSystem, includeSubagents });
+    const suffix = format === "jsonl" ? "reasoning.jsonl" : format === "json" ? "evidence.json" : "evidence.md";
+    const filename = `${bundle.suggested_basename}-${suffix}`;
+    return { format, filename, content, bundle, includeSystem, includeSubagents };
+  }
+
+  async function handleLocalSessions(req, res) {
+    if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+    if (!isTrustedRequest(req)) return sendJson(res, 403, { ok: false, error: "forbidden origin" });
+    try {
+      const limit = Number(queryParam(req, "limit")) || 60;
+      const sessions = listLocalSessions(ctx, { dshHome: configOpts.dshHome, limit });
+      return sendJson(res, 200, { ok: true, sessions });
+    } catch (err) {
+      return sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   async function handleExport(req, res) {
@@ -913,10 +992,14 @@ export function registerHiveWebRoutes(ctx, deps) {
         format: queryParam(req, "format"),
         runId: queryParam(req, "runId"),
         challengeKey: queryParam(req, "challengeKey"),
+        includeSubagents: queryParam(req, "includeSubagents") || "1",
+        includeSystem: queryParam(req, "includeSystem") || "1",
       });
-      const contentType = format === "json"
-        ? "application/json; charset=utf-8"
-        : "text/markdown; charset=utf-8";
+      const contentType = format === "jsonl"
+        ? "application/x-ndjson; charset=utf-8"
+        : format === "json"
+          ? "application/json; charset=utf-8"
+          : "text/markdown; charset=utf-8";
       const safeAscii = filename.replace(/[^\x20-\x7E]/g, "_");
       res.writeHead(200, {
         "content-type": contentType,
@@ -936,7 +1019,27 @@ export function registerHiveWebRoutes(ctx, deps) {
     if (!checkPostAuth(req, res)) return;
     try {
       const body = await readJsonBody(req);
-      const { filename, content, bundle } = await buildExportPayload(body);
+      const wantBundle = String(body.format || "").toLowerCase() === "all" || body.bundle === true;
+      const { filename, content, bundle, includeSystem, includeSubagents } = await buildExportPayload(body);
+      const tot = bundle.usage_summary?.total_including_subagents || bundle.usage_summary?.primary || {};
+      if (wantBundle) {
+        const savedBundle = saveEvidenceBundleToDisk({
+          bundle,
+          dshHome: configOpts.dshHome,
+          includeSystem,
+          includeSubagents,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          mode: "bundle",
+          ...savedBundle,
+          eventCount: bundle.conversation?.length || 0,
+          reasoningBlocks: Number(tot.reasoningBlocks || 0),
+          subagentCount: Number(bundle.local_session?.subagent_count || 0),
+          totalTokens: Number(tot.totalTokens || 0),
+          integrity: bundle.integrity,
+        });
+      }
       const saved = saveEvidenceToDisk({
         filename,
         content,
@@ -944,8 +1047,12 @@ export function registerHiveWebRoutes(ctx, deps) {
       });
       return sendJson(res, 200, {
         ok: true,
+        mode: "single",
         ...saved,
         eventCount: bundle.conversation?.length || 0,
+        reasoningBlocks: Number(tot.reasoningBlocks || 0),
+        subagentCount: Number(bundle.local_session?.subagent_count || 0),
+        totalTokens: Number(tot.totalTokens || 0),
         integrity: bundle.integrity,
       });
     } catch (err) {
@@ -961,6 +1068,8 @@ export function registerHiveWebRoutes(ctx, deps) {
     try {
       const body = await readJsonBody(req);
       const sessionId = String(body.sessionId || "").trim() || resolveFallbackSessionId(ctx);
+      const includeSubagents = body.includeSubagents !== false;
+      const includeSystem = body.includeSystem !== false;
       const uploaded = await uploadSessionTranscript({
         ctx,
         client,
@@ -968,6 +1077,9 @@ export function registerHiveWebRoutes(ctx, deps) {
         sessionId,
         runId: body.runId,
         challengeKey: body.challengeKey,
+        includeSubagents,
+        includeSystem,
+        dshHome: configOpts.dshHome,
       });
       return sendJson(res, 200, uploaded);
     } catch (err) {
@@ -1158,6 +1270,7 @@ export function registerHiveWebRoutes(ctx, deps) {
     ["join", handleJoin],
     ["leave", handleLeave],
     ["directive", handleDirective],
+    ["local-sessions", handleLocalSessions],
     ["export", handleExport],
     ["export-save", handleExportSave],
     ["upload-transcript", handleUploadTranscript],

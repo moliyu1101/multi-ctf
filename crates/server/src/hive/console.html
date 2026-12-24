@@ -166,7 +166,7 @@
 <body>
 <header>
   <div class="brand"><div class="hex">⬡</div>Muteki <span>Hive</span></div>
-  <span class="ver">v2.4</span>
+  <span class="ver">v2.5</span>
   <div class="pill-bar" id="global-stats"></div>
   <span class="spacer"></span>
   <input id="token" class="tok" type="password" placeholder="Hive Token (mh_…)" autocomplete="off">
@@ -673,9 +673,10 @@
     $('d-desc').textContent = c.description || '';
 
     const atts = data.attachments || [];
-    const chalAtts = atts.filter((a) => !/^transcript-.*\.(md|txt)$/i.test(String(a.filename || '')));
-    const trAtts = atts.filter((a) => /^transcript-.*\.(md|txt)$/i.test(String(a.filename || '')));
-    $('d-att-count').textContent = `(题目 ${chalAtts.length}${trAtts.length ? ` · 对话证据 ${trAtts.length}` : ''})`;
+    const isLogAtt = (a) => /^(transcript-.*\.(md|txt)|reasoning-log-.*\.(jsonl|json))$/i.test(String(a && (a.filename || a.name) || ''));
+    const chalAtts = atts.filter((a) => !isLogAtt(a));
+    const trAtts = atts.filter((a) => isLogAtt(a));
+    $('d-att-count').textContent = `(题目 ${chalAtts.length}${trAtts.length ? ` · 推理日志 ${trAtts.length}` : ''})`;
     const renderAttRows = (rows) => `<table><thead><tr><th>文件名</th><th>大小</th><th>SHA-256</th><th>操作</th></tr></thead><tbody>${rows.map((a) => {
       const dl = `${a.download_path}?token=${encodeURIComponent(state.token)}`;
       const curl = `curl -fL -H "Authorization: Bearer $HIVE_TOKEN" "${location.origin}${a.download_path}" -o "${a.filename}"`;
@@ -683,7 +684,7 @@
     }).join('')}</tbody></table>`;
     let attHtml = chalAtts.length ? renderAttRows(chalAtts) : '<div class="muted" style="font-size:12.5px">暂无题目附件。</div>';
     if (trAtts.length) {
-      attHtml += `<div style="margin-top:10px;font-size:12px;font-weight:700;color:var(--muted)">终端对话证据（点顶部「📥 导出证据」可一键合并）</div>${renderAttRows(trAtts)}`;
+      attHtml += `<div style="margin-top:10px;font-size:12px;font-weight:700;color:var(--muted)">终端完整推理日志 / 对话证据（点顶部「📥 导出证据」可一键合并下载）</div>${renderAttRows(trAtts)}`;
     }
     $('d-attachments').innerHTML = attHtml;
     $('d-attachments').querySelectorAll('[data-curl]').forEach((b) => b.onclick = () => copyText(b.dataset.curl, 'curl 下载命令'));
@@ -1655,18 +1656,79 @@
     return { base, markdown: lines.join('\n').trimEnd() + '\n', json: JSON.stringify(jsonBundle, null, 2) + '\n' };
   }
 
+  async function sha256HexWeb(text) {
+    if (window.crypto && window.crypto.subtle && typeof TextEncoder === 'function') {
+      const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return '';
+  }
+
+  async function buildMergedWebJsonl(sum, rawJsonlLogs, transcripts) {
+    const c = (sum && sum.challenge) || {};
+    const r = (sum && sum.run) || {};
+    const lines = [JSON.stringify({
+      type: 'hive/web-export-manifest',
+      schema: 'muteki-hive-web-reasoning-log-v2',
+      exported_at: new Date().toISOString(),
+      challenge: { name: c.name || '', challenge_key: c.challenge_key || '', run_id: r.run_id || c.run_id || '', solved: Boolean(r.solved), confirmed_flags: r.confirmed_flags || r.flags || [] },
+      jsonl_sources: rawJsonlLogs.map((x) => x.filename),
+      markdown_sources: transcripts.map((x) => x.filename),
+    })];
+    let eventLines = 0;
+    for (const log of rawJsonlLogs) {
+      lines.push(JSON.stringify({ type: 'hive/source-begin', filename: log.filename, attachment_id: log.attachment_id }));
+      for (const rawLine of String(log.content || '').split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        try {
+          JSON.parse(trimmed);
+          lines.push(trimmed);
+        } catch (e) {
+          lines.push(JSON.stringify({ type: 'hive/raw-text-line', filename: log.filename, text: rawLine }));
+        }
+        eventLines += 1;
+      }
+      lines.push(JSON.stringify({ type: 'hive/source-end', filename: log.filename }));
+    }
+    for (const tr of transcripts) {
+      lines.push(JSON.stringify({ type: 'hive/transcript-markdown', filename: tr.filename, content: tr.content }));
+    }
+    lines.push(JSON.stringify({
+      type: 'hive/blackboard-snapshot',
+      participants: (sum && sum.participants) || [],
+      facts: (sum && sum.facts) || [],
+      dead_ends: (sum && sum.dead_ends) || [],
+      intents: (sum && sum.intents) || [],
+      directives: (sum && sum.directives) || [],
+    }));
+    const payload = lines.join('\n') + '\n';
+    const sha256 = await sha256HexWeb(payload);
+    lines.push(JSON.stringify({ type: 'hive/integrity', algorithm: 'sha256', event_lines: eventLines, sha256: sha256 || 'unavailable-on-insecure-origin' }));
+    return lines.join('\n') + '\n';
+  }
+
   async function showExportModal() {
     if (!state.summary) { toast('题目详情尚未加载', true); return; }
     const sum = state.summary;
     const c = sum.challenge || {};
     const atts = Array.isArray(sum.attachments) ? sum.attachments : [];
-    const trAtts = atts.filter((a) => /^transcript-.*\.(md|txt)$/i.test(String(a.filename || a.name || '')));
+    const logAtts = atts.filter((a) => /^(transcript-.*\.(md|txt)|reasoning-log-.*\.(jsonl|json))$/i.test(String(a.filename || a.name || '')));
+    const jsonlAtts = logAtts.filter((a) => /\.(jsonl|json)$/i.test(String(a.filename || a.name || '')));
+    const trAtts = logAtts.filter((a) => /\.(md|txt)$/i.test(String(a.filename || a.name || '')));
     openModal(`
-      <div class="modal-h"><h3>📥 导出解题证据与对话 · ${esc(c.name || c.challenge_key || '')}</h3><button class="sm" id="ev-close">✕</button></div>
+      <div class="modal-h"><h3>📥 导出完整模型推理日志与比赛证据 · ${esc(c.name || c.challenge_key || '')}</h3><button class="sm" id="ev-close">✕</button></div>
       <div class="modal-b">
-        <div id="ev-status" class="muted" style="font-size:12.5px;margin-bottom:8px">正在合并黑板证据与已上传的终端对话（检测到 ${trAtts.length} 份）…</div>
+        <div id="ev-status" class="muted" style="font-size:12.5px;margin-bottom:8px">正在合并黑板证据与已上传日志（原始 JSONL ${jsonlAtts.length} 份 · Markdown 报告 ${trAtts.length} 份）…</div>
+        ${logAtts.length ? `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px">${logAtts.map((a) => {
+          const aid = a.id || a.attachment_id || '';
+          const fn = a.filename || a.name || 'log';
+          const dl = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}?token=${encodeURIComponent(state.token)}`;
+          return `<a href="${dl}" download="${esc(fn)}"><button class="sm">${/\.jsonl$/i.test(fn) ? '🧠' : '📄'} ${esc(fn)} (${fmtBytes(a.size)})</button></a>`;
+        }).join('')}</div>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-          <button class="sm primary" id="ev-dl-md" disabled>⬇ 下载 Markdown (.md)</button>
+          <button class="sm primary" id="ev-dl-jsonl" disabled>⬇ 下载合并完整推理日志 (.jsonl · 比赛推荐)</button>
+          <button class="sm" id="ev-dl-md" disabled>⬇ 下载合并 Markdown (.md)</button>
           <button class="sm" id="ev-dl-json" disabled>⬇ 下载 JSON (.json)</button>
           <button class="sm" id="ev-copy-md" disabled>📋 复制 Markdown</button>
         </div>
@@ -1675,6 +1737,7 @@
     `, async (root) => {
       root.querySelector('#ev-close').onclick = closeModal;
       const transcripts = [];
+      const rawJsonlLogs = [];
       for (const a of trAtts) {
         const aid = a.id || a.attachment_id || '';
         const fname = a.filename || a.name || 'transcript.md';
@@ -1682,23 +1745,34 @@
         try {
           const url = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
           const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token } });
-          if (res.ok) {
-            transcripts.push({ attachment_id: aid, filename: fname, content: await res.text() });
-          }
+          if (res.ok) transcripts.push({ attachment_id: aid, filename: fname, content: await res.text() });
+        } catch (e) {}
+      }
+      for (const a of jsonlAtts) {
+        const aid = a.id || a.attachment_id || '';
+        const fname = a.filename || a.name || 'reasoning-log.jsonl';
+        if (!aid) continue;
+        try {
+          const url = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
+          const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token } });
+          if (res.ok) rawJsonlLogs.push({ attachment_id: aid, filename: fname, content: await res.text() });
         } catch (e) {}
       }
       const ev = buildWebEvidence(sum, transcripts);
+      const mergedJsonl = await buildMergedWebJsonl(sum, rawJsonlLogs, transcripts);
       const stEl = root.querySelector('#ev-status');
       const prevEl = root.querySelector('#ev-preview');
       if (!stEl || !prevEl) return;
-      stEl.textContent = transcripts.length
-        ? `已自动合并 ${transcripts.length} 份终端完整对话记录 + 黑板事实/死路/Flag/指令，可直接下载提交比赛证据。`
-        : '当前已包含完整黑板证据链（事实/死路/Flag/任务/指令）。如需合并各终端完整对话，请在 DSH 插件点击「☁️ 同步对话」或等出 Flag 自动同步后重新导出。';
+      stEl.textContent = (rawJsonlLogs.length || transcripts.length)
+        ? `已自动合并 ${rawJsonlLogs.length} 份原始 JSONL 推理日志 + ${transcripts.length} 份 Markdown 报告 + 黑板证据链，含末尾 SHA256 校验。`
+        : '当前已包含完整黑板证据链。如需合并各终端完整思考链/工具原始日志，请在 DSH 插件点击「☁️ 同步日志」或等出 Flag 自动同步后重新导出。';
       prevEl.value = ev.markdown;
+      const dlJsonl = root.querySelector('#ev-dl-jsonl');
       const dlMd = root.querySelector('#ev-dl-md');
       const dlJson = root.querySelector('#ev-dl-json');
       const cpMd = root.querySelector('#ev-copy-md');
-      dlMd.disabled = false; dlJson.disabled = false; cpMd.disabled = false;
+      dlJsonl.disabled = false; dlMd.disabled = false; dlJson.disabled = false; cpMd.disabled = false;
+      dlJsonl.onclick = () => downloadBlob(ev.base + '-reasoning.jsonl', mergedJsonl, 'application/x-ndjson;charset=utf-8');
       dlMd.onclick = () => downloadBlob(ev.base + '.md', ev.markdown, 'text/markdown;charset=utf-8');
       dlJson.onclick = () => downloadBlob(ev.base + '.json', ev.json, 'application/json;charset=utf-8');
       cpMd.onclick = () => copyText(ev.markdown, '证据 Markdown');

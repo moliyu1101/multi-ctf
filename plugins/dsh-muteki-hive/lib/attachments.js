@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveDshHome } from "./config.js";
 
-const TRANSCRIPT_RE = /^transcript-.*\.(md|txt)$/i;
+const TRANSCRIPT_RE = /^(transcript-.*\.(md|txt)|reasoning-log-.*\.(jsonl|json))$/i;
 
 export function isTranscriptFilename(filename) {
   return TRANSCRIPT_RE.test(String(filename || "").trim());
