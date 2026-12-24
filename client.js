@@ -371,6 +371,47 @@ window.__ModuleLoader__.load({
       var cfgAutoUpload = cfgAutoUploadPair[0];
       var setCfgAutoUpload = cfgAutoUploadPair[1];
 
+      // CCB backup settings state
+      var cbEnabledPair = useState(false);
+      var cbEnabled = cbEnabledPair[0];
+      var setCbEnabled = cbEnabledPair[1];
+
+      var cbAutoSyncPair = useState(true);
+      var cbAutoSync = cbAutoSyncPair[0];
+      var setCbAutoSync = cbAutoSyncPair[1];
+
+      var cbUrlPair = useState("");
+      var cbUrl = cbUrlPair[0];
+      var setCbUrl = cbUrlPair[1];
+
+      var cbUserPair = useState("");
+      var cbUser = cbUserPair[0];
+      var setCbUser = cbUserPair[1];
+
+      var cbPassPair = useState("");
+      var cbPass = cbPassPair[0];
+      var setCbPass = cbPassPair[1];
+
+      var cbDiagPair = useState(null);
+      var cbDiag = cbDiagPair[0];
+      var setCbDiag = cbDiagPair[1];
+
+      var startingPair = useState("");
+      var startingKey = startingPair[0];
+      var setStartingKey = startingPair[1];
+
+      var attBusyPair = useState("");
+      var attBusyKey = attBusyPair[0];
+      var setAttBusyKey = attBusyPair[1];
+
+      var backupBusyPair = useState("");
+      var backupBusyKey = backupBusyPair[0];
+      var setBackupBusyKey = backupBusyPair[1];
+
+      var pubFilesPair = useState([]);
+      var pubFiles = pubFilesPair[0];
+      var setPubFiles = pubFilesPair[1];
+
       var dirTargetPair = useState("");
       var dirTarget = dirTargetPair[0];
       var setDirTarget = dirTargetPair[1];
@@ -452,6 +493,12 @@ window.__ModuleLoader__.load({
               setCfgAutoStop(data.config.autoStopOnSolved !== false);
               setCfgCandNotify(data.config.notifyOnCandidateFlag !== false);
               setCfgAutoUpload(data.config.autoUploadTranscript !== false);
+              if (data.config.backup) {
+                setCbEnabled(Boolean(data.config.backup.enabled));
+                setCbAutoSync(data.config.backup.autoSync !== false);
+                setCbUrl(data.config.backup.url || "");
+                setCbUser(data.config.backup.username || "");
+              }
               setFormInited(true);
             }
             if (Array.isArray(data.notifications) && data.notifications.length > 0) {
@@ -604,8 +651,122 @@ window.__ModuleLoader__.load({
         });
       }
 
+      function handleStartNewSession(ch) {
+        var ck = challengeKeyOf(ch);
+        var name = String((ch && ch.name) || ck);
+        if (!ck) return notify("缺少 challenge_key", true);
+        setStartingKey(ck);
+        apiPost("start-session", {
+          challengeKey: ck,
+          challengeName: name,
+          autoClaim: true,
+        }).then(function (res) {
+          setStartingKey("");
+          if (!res || !res.ok) {
+            return notify((res && res.error) || "新建会话开解失败", true);
+          }
+          emitBindingChanged();
+          var fileCount = res.downloaded && Array.isArray(res.downloaded.files) ? res.downloaded.files.length : 0;
+          var extra = fileCount > 0 ? "（已自动拉取 " + fileCount + " 个附件）" : "";
+          notify("已新建会话开解「" + name + "」" + extra, false);
+          if (inDrawer && onRequestClose) onRequestClose();
+          if (res.sessionId && openSessionInHost(res.sessionId)) {
+            return;
+          }
+          refresh(false);
+        });
+      }
+
+      function handlePullAttachments(ch) {
+        var ck = challengeKeyOf(ch);
+        setAttBusyKey(ck);
+        apiPost("pull-attachments", {
+          challengeKey: ck,
+          challengeName: (ch && ch.name) || ck,
+          sessionId: effectiveSessionId,
+        }).then(function (res) {
+          setAttBusyKey("");
+          if (res && res.ok) {
+            var n = Array.isArray(res.files) ? res.files.length : 0;
+            notify(n > 0 ? "已拉取 " + n + " 个附件到：" + res.dir : "本题暂无题目附件", false);
+          } else {
+            notify((res && res.error) || "拉取附件失败", true);
+          }
+        });
+      }
+
+      function handleUploadAttachmentFile(ch, fileList) {
+        var ck = challengeKeyOf(ch);
+        var files = Array.prototype.slice.call(fileList || []);
+        if (!ck || files.length === 0) return;
+        setAttBusyKey(ck);
+        var idx = 0;
+        var okCount = 0;
+        function next() {
+          if (idx >= files.length) {
+            setAttBusyKey("");
+            notify("已上传 " + okCount + "/" + files.length + " 个附件", okCount === files.length ? false : true);
+            loadDetail(ch);
+            refresh(false);
+            return;
+          }
+          var f = files[idx++];
+          getCsrf(false).then(function (tok) {
+            var headers = { "content-type": f.type || "application/octet-stream" };
+            if (tok) headers["x-dsh-csrf"] = tok;
+            return fetch(API_BASE + "/upload-attachment?challengeKey=" + encodeURIComponent(ck) + "&filename=" + encodeURIComponent(f.name), {
+              method: "POST",
+              headers: headers,
+              body: f,
+            });
+          })
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+              if (d && d.ok) okCount += 1;
+              next();
+            })
+            .catch(function () { next(); });
+        }
+        next();
+      }
+
+      function handleBackupToCcb(ch) {
+        var ck = challengeKeyOf(ch);
+        setBackupBusyKey(ck);
+        apiPost("backup-ccb", { challengeKey: ck }).then(function (res) {
+          setBackupBusyKey("");
+          if (res && res.ok) {
+            var r = res.result || {};
+            var upCount = Array.isArray(r.uploaded) ? r.uploaded.length : 0;
+            var skCount = Array.isArray(r.skipped) ? r.skipped.length : 0;
+            notify("已备份到 CCB #" + (r.ccbChallengeId || "") + "（新传附件 " + upCount + "，跳过 " + skCount + "）", false);
+          } else {
+            notify((res && res.error) || "备份到 CCB 失败", true);
+          }
+        });
+      }
+
+      function handleTestCcb() {
+        setSaveBusy(true);
+        var payload = { url: cbUrl, username: cbUser, enabled: cbEnabled, autoSync: cbAutoSync };
+        if (cbPass.trim()) payload.password = cbPass;
+        apiPost("backup-test", payload).then(function (res) {
+          setSaveBusy(false);
+          setCbDiag((res && res.result) || { ok: false, error: (res && res.error) || "测试失败" });
+          if (res && res.ok) notify("CCB 连接成功 (" + res.result.latencyMs + "ms)", false);
+          else notify((res && res.result && res.result.error) || "CCB 连接失败", true);
+        });
+      }
+
       function handleSaveConfig(clearToken) {
         setSaveBusy(true);
+        var backupPatch = {
+          enabled: cbEnabled,
+          autoSync: cbAutoSync,
+          url: cbUrl,
+          username: cbUser,
+        };
+        if (cbPass.trim()) backupPatch.password = cbPass;
         var payload = {
           enabled: cfgEnabled,
           url: cfgUrl,
@@ -615,6 +776,7 @@ window.__ModuleLoader__.load({
           autoStopOnSolved: cfgAutoStop,
           notifyOnCandidateFlag: cfgCandNotify,
           autoUploadTranscript: cfgAutoUpload,
+          backup: backupPatch,
         };
         if (clearToken) payload.clearToken = true;
         else if (cfgToken.trim()) payload.token = cfgToken.trim();
@@ -623,6 +785,7 @@ window.__ModuleLoader__.load({
           setSaveBusy(false);
           if (res && res.ok) {
             setCfgToken("");
+            setCbPass("");
             setDiag(res.diag || null);
             emitBindingChanged();
             notify(clearToken ? "已清除 Token" : (res.diag && res.diag.ok ? "保存并连接成功" : "已保存配置"), false);
@@ -659,15 +822,47 @@ window.__ModuleLoader__.load({
           orchestrate_mode: pubOrch,
           description: pubDesc.trim(),
         }).then(function (res) {
-          setPubBusy(false);
           if (res && res.ok) {
+            var chObj = (res.result && (res.result.challenge || res.result)) || res.result;
+            var chKey = challengeKeyOf(chObj);
+            if (pubFiles.length > 0 && chKey) {
+              var idx = 0;
+              function uploadNext() {
+                if (idx >= pubFiles.length) {
+                  setPubBusy(false);
+                  setPubFiles([]);
+                  setPubResult(res.result || res);
+                  setPubName("");
+                  setPubTarget("");
+                  setPubDesc("");
+                  notify("题目与 " + pubFiles.length + " 个附件已发布（已自动同步 CCB）", false);
+                  refresh(false);
+                  return;
+                }
+                var f = pubFiles[idx++];
+                getCsrf(false).then(function (tok) {
+                  var headers = { "content-type": f.type || "application/octet-stream" };
+                  if (tok) headers["x-dsh-csrf"] = tok;
+                  return fetch(API_BASE + "/upload-attachment?challengeKey=" + encodeURIComponent(chKey) + "&filename=" + encodeURIComponent(f.name), {
+                    method: "POST",
+                    headers: headers,
+                    body: f,
+                  });
+                }).then(uploadNext).catch(uploadNext);
+              }
+              uploadNext();
+              return;
+            }
+            setPubBusy(false);
             setPubResult(res.result || res);
             setPubName("");
             setPubTarget("");
             setPubDesc("");
-            notify("题目发布成功", false);
+            var bkMsg = res.backup && res.backup.ok ? "（已备份至 CCB #" + res.backup.ccbChallengeId + "）" : "";
+            notify("题目发布成功" + bkMsg, false);
             refresh(false);
           } else {
+            setPubBusy(false);
             notify((res && res.error) || "发布失败", true);
           }
         });
@@ -820,7 +1015,11 @@ window.__ModuleLoader__.load({
                     h(
                       "div",
                       { className: "mh-row" },
-                      h("span", { style: { fontWeight: 700, fontSize: "13.5px" } }, (ch && ch.name) || ck),
+                      h("span", {
+                        style: { fontWeight: 700, fontSize: "13.5px", cursor: "pointer", textDecoration: "underline dotted rgba(148,163,184,.5)" },
+                        title: "点击新建独立会话并自动开解（自动拉取附件）",
+                        onClick: function () { handleStartNewSession(ch); },
+                      }, (ch && ch.name) || ck),
                       h("span", { className: "mh-pill" }, CATEGORY_LABEL[cat] || cat.toUpperCase()),
                       h("span", { className: "mh-pill " + stCls }, STATUS_LABEL[st] || st),
                       isCurrent ? h("span", { className: "mh-pill is-ok" }, "✓ 本会话已加入") : null,
@@ -828,6 +1027,12 @@ window.__ModuleLoader__.load({
                     h(
                       "div",
                       { className: "mh-row" },
+                      h("button", {
+                        type: "button",
+                        className: "mh-btn is-primary is-sm",
+                        disabled: Boolean(startingKey || joiningKey),
+                        onClick: function () { handleStartNewSession(ch); },
+                      }, startingKey === ck ? "建会话中…" : "🚀 新建会话开解"),
                       isCurrent
                         ? h("button", {
                             type: "button",
@@ -835,23 +1040,14 @@ window.__ModuleLoader__.load({
                             disabled: leaving,
                             onClick: handleLeave,
                           }, leaving ? "离开中…" : "离开房间")
-                        : h(
-                            React.Fragment,
-                            null,
-                            h("button", {
-                              type: "button",
-                              className: "mh-btn is-primary is-sm",
-                              disabled: Boolean(joiningKey),
-                              onClick: function () { handleJoin(ch, true); },
-                            }, isJoining ? "加入中…" : "让本会话加入"),
-                            h("button", {
-                              type: "button",
-                              className: "mh-btn is-sm",
-                              disabled: Boolean(joiningKey),
-                              title: "仅绑定房间并领取任务，不自动发送启动消息",
-                              onClick: function () { handleJoin(ch, false); },
-                            }, "仅加入"),
-                          ),
+                        : (effectiveSessionId
+                            ? h("button", {
+                                type: "button",
+                                className: "mh-btn is-sm",
+                                disabled: Boolean(joiningKey || startingKey),
+                                onClick: function () { handleJoin(ch, true); },
+                              }, isJoining ? "加入中…" : "本会话加入")
+                            : null),
                       h("button", {
                         type: "button",
                         className: "mh-btn is-sm",
@@ -902,6 +1098,12 @@ window.__ModuleLoader__.load({
               disabled: isBusy,
               onClick: function () { loadDetail(ch); },
             }, "刷新详情"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              disabled: backupBusyKey === challengeKeyOf(ch),
+              onClick: function () { handleBackupToCcb(ch); },
+            }, backupBusyKey === challengeKeyOf(ch) ? "备份中…" : "☁️ 备份到 CCB"),
             h("button", {
               type: "button",
               className: "mh-btn is-sm",
@@ -1011,15 +1213,66 @@ window.__ModuleLoader__.load({
                   return h("div", { key: i, className: "mh-list-item" }, String(d.reason || d.tested || JSON.stringify(d)).slice(0, 160));
                 }))
             : null,
-          attachments.length > 0
-            ? h("div", null,
-                h("p", { className: "mh-detail-sec" }, "二进制附件（" + attachments.length + "）"),
-                attachments.map(function (a, i) {
-                  return h("div", { key: i, className: "mh-list-item mh-mono" },
-                    (a.filename || a.name || "attachment") + (a.size ? " (" + a.size + " B)" : ""),
-                  );
-                }))
-            : null,
+          (function () {
+            var chalAtts = [];
+            var trAtts = [];
+            for (var ai = 0; ai < attachments.length; ai++) {
+              var aItem = attachments[ai];
+              var aName = String((aItem && (aItem.filename || aItem.name)) || "");
+              if (/^transcript-.*\.(md|txt)$/i.test(aName)) trAtts.push(aItem);
+              else chalAtts.push(aItem);
+            }
+            var ckNow = challengeKeyOf(ch);
+            return h(
+              React.Fragment,
+              null,
+              h("div", null,
+                h("div", { className: "mh-between", style: { marginBottom: "4px" } },
+                  h("p", { className: "mh-detail-sec", style: { margin: 0 } }, "题目附件（" + chalAtts.length + "）"),
+                  h("div", { className: "mh-row" },
+                    chalAtts.length > 0
+                      ? h("button", {
+                          type: "button",
+                          className: "mh-btn is-sm",
+                          disabled: attBusyKey === ckNow,
+                          onClick: function () { handlePullAttachments(ch); },
+                        }, attBusyKey === ckNow ? "拉取中…" : "⬇ 拉取到本地")
+                      : null,
+                    h("label", { className: "mh-btn is-sm", style: { cursor: "pointer" } },
+                      attBusyKey === ckNow ? "上传中…" : "➕ 上传附件",
+                      h("input", {
+                        type: "file",
+                        multiple: true,
+                        style: { display: "none" },
+                        onChange: function (e) {
+                          handleUploadAttachmentFile(ch, e.target.files);
+                          e.target.value = "";
+                        },
+                      })))),
+                chalAtts.length > 0
+                  ? chalAtts.map(function (a, i) {
+                      var aId = String(a.id || a.attachment_id || "");
+                      var aName = String(a.filename || a.name || "attachment");
+                      var dlHref = API_BASE + "/download-attachment?challengeKey=" + encodeURIComponent(ckNow) + "&attId=" + encodeURIComponent(aId) + "&filename=" + encodeURIComponent(aName);
+                      return h("div", { key: i, className: "mh-list-item mh-between" },
+                        h("span", { className: "mh-mono" }, aName + (a.size ? " (" + a.size + " B)" : "")),
+                        h("a", { className: "mh-btn is-sm", href: dlHref, download: aName }, "💾 下载"));
+                    })
+                  : h("div", { className: "mh-muted" }, "暂无题目附件，可点右上角「➕ 上传附件」")),
+              trAtts.length > 0
+                ? h("div", null,
+                    h("p", { className: "mh-detail-sec" }, "终端对话证据（" + trAtts.length + "）"),
+                    trAtts.map(function (a, i) {
+                      var aId = String(a.id || a.attachment_id || "");
+                      var aName = String(a.filename || a.name || "transcript.md");
+                      var dlHref = API_BASE + "/download-attachment?challengeKey=" + encodeURIComponent(ckNow) + "&attId=" + encodeURIComponent(aId) + "&filename=" + encodeURIComponent(aName);
+                      return h("div", { key: i, className: "mh-list-item mh-between" },
+                        h("span", { className: "mh-mono" }, "📄 " + aName),
+                        h("a", { className: "mh-btn is-sm", href: dlHref, download: aName }, "下载"));
+                    }))
+                : null,
+            );
+          })(),
           !isBusy && detail && participants.length === 0 && intents.length === 0 && facts.length === 0 && deadEnds.length === 0 && attachments.length === 0
             ? h("div", { className: "mh-muted" }, "黑板尚无记录，点击「让本会话加入」即可直接开工。")
             : null,
@@ -1083,18 +1336,36 @@ window.__ModuleLoader__.load({
               value: pubDesc,
               onChange: function (e) { setPubDesc(e.target.value); },
             })),
+          h("div", { className: "mh-field" },
+            h("label", { className: "mh-label" }, "题目附件（可选，支持多选，发布后自动同步至 CCB）"),
+            h("input", {
+              type: "file",
+              multiple: true,
+              className: "mh-input",
+              onChange: function (e) { setPubFiles(Array.prototype.slice.call(e.target.files || [])); },
+            }),
+            pubFiles.length > 0
+              ? h("div", { className: "mh-muted" }, "已选 " + pubFiles.length + " 个文件：" + pubFiles.map(function (f) { return f.name; }).join("、"))
+              : null),
           h("div", { className: "mh-row" },
             h("button", { type: "submit", className: "mh-btn is-primary", disabled: pubBusy },
               pubBusy ? "发布中…" : "发布到 Hive 平台")),
           createdCh && challengeKeyOf(createdCh)
             ? h("div", { className: "mh-banner is-ok mh-between" },
                 h("span", null, "已发布：" + (createdCh.name || challengeKeyOf(createdCh))),
-                h("button", {
-                  type: "button",
-                  className: "mh-btn is-primary is-sm",
-                  disabled: Boolean(joiningKey),
-                  onClick: function () { handleJoin(createdCh, true); },
-                }, joiningKey === challengeKeyOf(createdCh) ? "加入中…" : "立即让本会话加入并开工"))
+                h("div", { className: "mh-row" },
+                  h("button", {
+                    type: "button",
+                    className: "mh-btn is-primary is-sm",
+                    disabled: Boolean(startingKey),
+                    onClick: function () { handleStartNewSession(createdCh); },
+                  }, "🚀 新建会话开解"),
+                  h("button", {
+                    type: "button",
+                    className: "mh-btn is-sm",
+                    disabled: Boolean(joiningKey),
+                    onClick: function () { handleJoin(createdCh, true); },
+                  }, "本会话加入")))
             : null,
         );
       }
@@ -1214,6 +1485,62 @@ window.__ModuleLoader__.load({
               ? h("div", { className: "mh-muted mh-mono" }, "配置文件：" + cfg.configPath)
               : null,
           ),
+          h("div", { className: "mh-card" },
+            h("p", { className: "mh-detail-sec" }, "☁️ 外部备份平台（CCB 团队题目共享平台）"),
+            h("div", { className: "mh-row", style: { gap: "18px" } },
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cbEnabled,
+                  onChange: function (e) { setCbEnabled(e.target.checked); },
+                }),
+                "启用 CCB 备份"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cbAutoSync,
+                  onChange: function (e) { setCbAutoSync(e.target.checked); },
+                }),
+                "发题/开题/传附件时自动备份")),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "CCB 平台地址"),
+              h("input", {
+                className: "mh-input mh-mono",
+                placeholder: "http://host/ccb",
+                value: cbUrl,
+                onChange: function (e) { setCbUrl(e.target.value); },
+              })),
+            h("div", { className: "mh-grid-2" },
+              h("div", { className: "mh-field" },
+                h("label", { className: "mh-label" }, "管理员账号"),
+                h("input", {
+                  className: "mh-input",
+                  placeholder: "admin",
+                  value: cbUser,
+                  onChange: function (e) { setCbUser(e.target.value); },
+                })),
+              h("div", { className: "mh-field" },
+                h("label", { className: "mh-label" }, "管理员密码"),
+                h("input", {
+                  type: "password",
+                  className: "mh-input",
+                  placeholder: (cfg.backup && cfg.backup.passwordSet) ? "已保存（留空保持不变）" : "输入密码",
+                  value: cbPass,
+                  onChange: function (e) { setCbPass(e.target.value); },
+                }))),
+            h("div", { className: "mh-row" },
+              h("button", {
+                type: "button",
+                className: "mh-btn is-sm",
+                disabled: saveBusy,
+                onClick: handleTestCcb,
+              }, "测试 CCB 连接")),
+            cbDiag
+              ? h("div", { className: "mh-banner " + (cbDiag.ok ? "is-ok" : "is-err") },
+                  cbDiag.ok
+                    ? "✓ CCB 连接正常 · 延迟 " + cbDiag.latencyMs + "ms · 账号 " + cbDiag.username + " (" + cbDiag.role + ") · 已有 " + cbDiag.challengeCount + " 题"
+                    : "✗ " + (cbDiag.error || "CCB 连接失败"))
+              : null),
           h("div", { className: "mh-card is-soft" },
             h("p", { className: "mh-detail-sec" }, "使用提示"),
             h("div", { className: "mh-muted" }, "1. 本插件原生注册 22 个 hive_* 工具，点击「让本会话加入」即可直连房间并自动开工。"),
@@ -1523,7 +1850,38 @@ window.__ModuleLoader__.load({
       );
     }
 
+    var hostServices = { uiWorkspace: null, layout: null };
+    function openSessionInHost(sessionId) {
+      try {
+        if (hostServices.uiWorkspace && typeof hostServices.uiWorkspace.openSession === "function") {
+          hostServices.uiWorkspace.openSession(sessionId);
+          return true;
+        }
+      } catch (e) {}
+      try {
+        if (hostServices.layout && typeof hostServices.layout.selectPanel === "function") {
+          hostServices.layout.selectPanel(null);
+        }
+      } catch (e) {}
+      return false;
+    }
+
     function apply(ctx) {
+      try { hostServices.uiWorkspace = ctx.get("uiWorkspace") || null; } catch (e) {}
+      try { hostServices.layout = ctx.get("layout") || null; } catch (e) {}
+      if (typeof ctx.inject === "function") {
+        try {
+          ctx.inject(["uiWorkspace"], function (sctx) {
+            hostServices.uiWorkspace = sctx.uiWorkspace || hostServices.uiWorkspace;
+          });
+        } catch (e) {}
+        try {
+          ctx.inject(["layout"], function (sctx) {
+            hostServices.layout = sctx.layout || hostServices.layout;
+          });
+        } catch (e) {}
+      }
+
       if (typeof ctx.effect === "function") {
         ctx.effect(function () { return installStyles(); }, "dsh-muteki-hive: styles");
       } else {

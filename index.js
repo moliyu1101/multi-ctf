@@ -1,3 +1,4 @@
+import { createCcbBackupClient } from "./lib/ccb-backup.js";
 import { loadConfig } from "./lib/config.js";
 import { createHiveClient } from "./lib/hive-client.js";
 import { buildHiveSystemPrompt } from "./lib/prompt.js";
@@ -43,6 +44,10 @@ export function apply(ctx, config = {}) {
         realtime.disposeAll();
       }
     },
+  });
+
+  const ccbBackup = createCcbBackupClient(getConfig, {
+    fetchImpl: configOpts.ccbFetchImpl ?? configOpts.fetchImpl,
   });
 
   realtime = createRealtimeBridge({
@@ -124,6 +129,7 @@ export function apply(ctx, config = {}) {
       setConfig,
       client,
       realtime,
+      ccbBackup,
       configOpts: {
         ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
         ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),

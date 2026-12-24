@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -7,7 +8,14 @@ import { after, before, describe, test } from "node:test";
 
 import { apply as applyPlugin } from "../index.js";
 import {
+  pullChallengeAttachments,
+  safeFilename,
+  splitAttachments,
+} from "../lib/attachments.js";
+import { createCcbBackupClient } from "../lib/ccb-backup.js";
+import {
   loadConfig,
+  normalizeBackupUrl,
   normalizeUrl,
   sanitizeConfig,
   saveConfig,
@@ -92,6 +100,23 @@ describe("lib/config.js", () => {
       });
       assert.equal(partialEnv.url, "https://hive.example.com");
       assert.equal(partialEnv.token, "mh_envtoken123");
+
+      // Backup config preserves password on partial update and redacts in sanitizeConfig
+      assert.equal(normalizeBackupUrl("http://ccb.local/ccb/"), "http://ccb.local/ccb");
+      const withBackup = saveConfig(
+        { backup: { enabled: true, url: "http://ccb.local/ccb/", username: "admin", password: "secret-password", autoSync: true } },
+        { configPath, env: {} },
+      );
+      assert.equal(withBackup.backup.password, "secret-password");
+      const updBackup = saveConfig(
+        { backup: { username: "admin2", password: "" } },
+        { configPath, env: {} },
+      );
+      assert.equal(updBackup.backup.username, "admin2");
+      assert.equal(updBackup.backup.password, "secret-password");
+      const safeBackup = sanitizeConfig(updBackup);
+      assert.equal(safeBackup.backup.passwordSet, true);
+      assert.equal("password" in safeBackup.backup, false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -650,5 +675,131 @@ describe("lib/hive-client.js & index.js integration", () => {
     assert.match(md, /SQLi not present/);
     assert.match(md, /平台双向指令记录/);
     assert.match(md, /完整性摘要 \(SHA256\)/);
+  });
+
+  test("attachments manager filters transcripts, sanitizes filenames, and dedupes by sha256", async () => {
+    const dir = makeTempDir();
+    try {
+      assert.equal(safeFilename("../../evil\\pwn:bin"), "pwn_bin");
+      const { challengeAttachments, transcriptAttachments } = splitAttachments([
+        { id: "a1", filename: "vuln.elf" },
+        { id: "a2", filename: "transcript-txy-1234.md" },
+      ]);
+      assert.equal(challengeAttachments.length, 1);
+      assert.equal(transcriptAttachments.length, 1);
+
+      const payload = Buffer.from("ELF-FAKE-BINARY");
+      const sha = crypto.createHash("sha256").update(payload).digest("hex");
+      let downloads = 0;
+      const mockClient = {
+        downloadAttachmentBytes: async () => {
+          downloads += 1;
+          return { bytes: payload, contentType: "application/octet-stream" };
+        },
+      };
+
+      const first = await pullChallengeAttachments({
+        client: mockClient,
+        challengeKey: "pwn:demo",
+        targetDir: dir,
+        attachments: [
+          { id: "a1", filename: "../vuln.elf", sha256: sha },
+          { id: "a2", filename: "transcript-txy-1234.md" },
+        ],
+      });
+      assert.equal(first.files.length, 1);
+      assert.equal(first.files[0].filename, "vuln.elf");
+      assert.equal(first.files[0].skipped, false);
+      assert.equal(downloads, 1);
+
+      // Second pull skips download when SHA256 matches
+      const second = await pullChallengeAttachments({
+        client: mockClient,
+        challengeKey: "pwn:demo",
+        targetDir: dir,
+        attachments: [{ id: "a1", filename: "vuln.elf", sha256: sha }],
+      });
+      assert.equal(second.files[0].skipped, true);
+      assert.equal(downloads, 1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ccb backup client logs in, creates/updates challenge, and uploads attachments without duplicating", async () => {
+    const ccbChallenges = [];
+    const uploadedFiles = [];
+    const ccbServer = http.createServer(async (req, res) => {
+      const u = new URL(req.url, "http://127.0.0.1");
+      const send = (code, data) => {
+        res.writeHead(code, { "content-type": "application/json" });
+        res.end(JSON.stringify(data));
+      };
+      if (u.pathname === "/ccb/api/auth/login" && req.method === "POST") {
+        const b = await readJson(req);
+        if (b.username !== "admin" || b.password !== "pw") return send(401, { error: "bad creds" });
+        return send(200, { token: "ccb_tok_1", user: { username: "admin", role: "admin" } });
+      }
+      if (req.headers.authorization !== "Bearer ccb_tok_1") return send(401, { error: "unauthorized" });
+      if (u.pathname === "/ccb/api/auth/me") return send(200, { user: { username: "admin", role: "admin" } });
+      if (u.pathname === "/ccb/api/challenges" && req.method === "GET") return send(200, { challenges: ccbChallenges });
+      if (u.pathname === "/ccb/api/admin/challenges" && req.method === "POST") {
+        const b = await readJson(req);
+        const doc = { id: ccbChallenges.length + 1, ...b, attachments: [] };
+        ccbChallenges.push(doc);
+        return send(200, { challenge: doc });
+      }
+      if (u.pathname.match(/^\/ccb\/api\/admin\/challenges\/\d+$/) && req.method === "PATCH") {
+        const id = Number(u.pathname.split("/").pop());
+        const b = await readJson(req);
+        const found = ccbChallenges.find((c) => c.id === id);
+        Object.assign(found, b);
+        return send(200, { challenge: found });
+      }
+      if (u.pathname.match(/^\/ccb\/api\/admin\/challenges\/\d+\/attachments$/) && req.method === "POST") {
+        const id = Number(u.pathname.split("/")[5]);
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const buf = Buffer.concat(chunks);
+        const fname = u.searchParams.get("filename");
+        const found = ccbChallenges.find((c) => c.id === id);
+        found.attachments.push({ id: found.attachments.length + 1, filename: fname, size: buf.length });
+        uploadedFiles.push({ id, filename: fname, size: buf.length });
+        return send(200, { ok: true });
+      }
+      return send(404, { error: "not found" });
+    });
+    await new Promise((r) => ccbServer.listen(0, "127.0.0.1", r));
+    const ccbUrl = `http://127.0.0.1:${ccbServer.address().port}/ccb`;
+    try {
+      const ccb = createCcbBackupClient(() => ({
+        backup: { enabled: true, autoSync: true, url: ccbUrl, username: "admin", password: "pw" },
+      }));
+      const diag = await ccb.testConnection();
+      assert.equal(diag.ok, true);
+      assert.equal(diag.role, "admin");
+
+      const r1 = await ccb.syncChallenge({
+        challenge: { name: "ez-pwn", category: "pwn", description: "stack", target: "1.2.3.4:9999", challenge_key: "pwn:1" },
+        attachments: [
+          { id: "a1", filename: "pwn", size: 4, bytes: Buffer.from("TEST") },
+          { id: "a2", filename: "transcript-txy.md", size: 10, bytes: Buffer.from("0123456789") },
+        ],
+      });
+      assert.equal(r1.created, true);
+      assert.deepEqual(r1.uploaded, ["pwn"]);
+      assert.equal(uploadedFiles.length, 1);
+
+      // Syncing again updates challenge and skips already-uploaded attachment
+      const r2 = await ccb.syncChallenge({
+        challenge: { name: "ez-pwn", category: "pwn", description: "stack v2", challenge_key: "pwn:1" },
+        attachments: [{ id: "a1", filename: "pwn", size: 4, bytes: Buffer.from("TEST") }],
+      });
+      assert.equal(r2.created, false);
+      assert.deepEqual(r2.uploaded, []);
+      assert.deepEqual(r2.skipped, ["pwn"]);
+    } finally {
+      await new Promise((r) => ccbServer.close(r));
+    }
   });
 });
