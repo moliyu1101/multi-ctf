@@ -420,6 +420,36 @@ export function createHiveClient(getConfig, opts = {}) {
     );
   }
 
+  async function getChallengeDetail(challengeKey, timeoutMs = 10000) {
+    return restRequest("GET", `/api/hive/v1/challenges/${encodeURIComponent(challengeKey)}`, {
+      auth: true,
+      timeoutMs,
+    });
+  }
+
+  async function downloadAttachmentBytes(challengeKey, attId, timeoutMs = 60000) {
+    const cfg = resolveConfig();
+    assertReady(cfg);
+    const url = `${cfg.url}/api/hive/v1/challenges/${encodeURIComponent(challengeKey)}/attachments/${encodeURIComponent(attId)}`;
+    const res = await fetchWithRetry(
+      url,
+      {
+        method: "GET",
+        headers: { authorization: `Bearer ${cfg.token}` },
+      },
+      timeoutMs,
+    );
+    if (!res.ok) {
+      const data = await readResponseJson(res).catch(() => ({}));
+      throw formatHttpError(res, data, `GET attachment (${attId})`);
+    }
+    const ab = await res.arrayBuffer();
+    return {
+      bytes: Buffer.from(ab),
+      contentType: res.headers?.get?.("content-type") || "application/octet-stream",
+    };
+  }
+
   async function uploadAttachment(
     challengeKey,
     filename,
@@ -602,7 +632,9 @@ export function createHiveClient(getConfig, opts = {}) {
     me,
     listChallenges,
     getRunSummary,
+    getChallengeDetail,
     listAttachments,
+    downloadAttachmentBytes,
     uploadAttachment,
     publishChallenge,
     orchestrateRun,

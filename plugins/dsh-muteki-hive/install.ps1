@@ -174,6 +174,10 @@ function Write-HiveConfig([string]$dshHome) {
       if ($old.agentLabel) { $obj.agentLabel = [string]$old.agentLabel }
       if ($old.skills) { $obj.skills = @($old.skills) }
       if ($null -ne $old.autoInjectPrompt) { $obj.autoInjectPrompt = [bool]$old.autoInjectPrompt }
+      if ($null -ne $old.autoStopOnSolved) { $obj.autoStopOnSolved = [bool]$old.autoStopOnSolved }
+      if ($null -ne $old.notifyOnCandidateFlag) { $obj.notifyOnCandidateFlag = [bool]$old.notifyOnCandidateFlag }
+      if ($null -ne $old.autoUploadTranscript) { $obj.autoUploadTranscript = [bool]$old.autoUploadTranscript }
+      if ($old.backup) { $obj.backup = $old.backup }
       if ($old.timeoutMs) { $obj.timeoutMs = [int]$old.timeoutMs }
     } catch {}
   }

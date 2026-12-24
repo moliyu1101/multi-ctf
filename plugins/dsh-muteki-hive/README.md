@@ -7,6 +7,8 @@
 - **原生内置 22 个 `hive_*` 工具**：无需手动编辑 MCP JSON 配置，安装即用（`hive_publish_challenge`、`hive_list_challenges`、`hive_join`、`hive_next_task`、`hive_complete_intent`、`hive_orchestrate`、`hive_submit_fact`、`hive_mark_deadend`、`hive_submit_flag`、`hive_flag_verdict`、`hive_progress`、`hive_leave` 等）。
 - **多窗口会话隔离**：每个 DSH 对话标签页自动分配独立的 `Mcp-Session-Id`，并行解不同题目互不串台。
 - **自动注入协同规范**：连上平台后自动向系统提示词注入 Muteki Hive 铁律（`<untrusted_blackboard_data>` 防提示注入、两段式 Flag 验证、掉线接力 `relay_handoff`、心跳保活与 `whats_new` 增量同步），无需再额外装 skill。
+- **一键新建会话开解 + 自动拉取附件**：点击题目名称或「🚀 新建会话开解」，自动创建独立工作区与新会话、拉取校验非对话附件到本地（按 SHA256 去重、不自动解压）、绑定房间并立即跳转开工；详情页支持手动拉取/下载/补传附件，发题页支持多文件上传。
+- **外部 CCB 平台自动备份**：在「连接设置」配置 CCB 地址与管理员凭据后，发题、开题、传附件会自动同步题目描述与附件到 CCB 备份平台（自动按文件名与大小去重，忽略 `transcript-*.md`）。
 - **双向实时推送（平台 → 终端）**：
   - 自动订阅所加入题目的实时事件（SSE 长连接 + 4 秒 JSON 轮询双保险，兼容 Cloudflare Tunnel 与旧版 Hive）。
   - 队友或平台确认出 Flag（`flag_confirmed`）、队长下发 `stop` 指令时，**立即自动中断当前 DSH 任务**并写入收工提示，避免多机重复跑。

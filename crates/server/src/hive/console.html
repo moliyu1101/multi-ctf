@@ -654,12 +654,19 @@
     $('d-desc').textContent = c.description || '';
 
     const atts = data.attachments || [];
-    $('d-att-count').textContent = `(${atts.length})`;
-    $('d-attachments').innerHTML = atts.length ? `<table><thead><tr><th>文件名</th><th>大小</th><th>SHA-256</th><th>操作</th></tr></thead><tbody>${atts.map((a) => {
+    const chalAtts = atts.filter((a) => !/^transcript-.*\.(md|txt)$/i.test(String(a.filename || '')));
+    const trAtts = atts.filter((a) => /^transcript-.*\.(md|txt)$/i.test(String(a.filename || '')));
+    $('d-att-count').textContent = `(题目 ${chalAtts.length}${trAtts.length ? ` · 对话证据 ${trAtts.length}` : ''})`;
+    const renderAttRows = (rows) => `<table><thead><tr><th>文件名</th><th>大小</th><th>SHA-256</th><th>操作</th></tr></thead><tbody>${rows.map((a) => {
       const dl = `${a.download_path}?token=${encodeURIComponent(state.token)}`;
       const curl = `curl -fL -H "Authorization: Bearer $HIVE_TOKEN" "${location.origin}${a.download_path}" -o "${a.filename}"`;
       return `<tr><td class="mono">${esc(a.filename)}</td><td class="muted">${fmtBytes(a.size)}</td><td class="mono muted">${esc(String(a.sha256 || '').slice(0, 12))}…</td><td><a href="${dl}" download="${esc(a.filename)}"><button class="sm">下载</button></a> <button class="sm" data-curl="${esc(curl)}">curl</button></td></tr>`;
-    }).join('')}</tbody></table>` : '<div class="muted" style="font-size:12.5px">暂无附件。</div>';
+    }).join('')}</tbody></table>`;
+    let attHtml = chalAtts.length ? renderAttRows(chalAtts) : '<div class="muted" style="font-size:12.5px">暂无题目附件。</div>';
+    if (trAtts.length) {
+      attHtml += `<div style="margin-top:10px;font-size:12px;font-weight:700;color:var(--muted)">终端对话证据（点顶部「📥 导出证据」可一键合并）</div>${renderAttRows(trAtts)}`;
+    }
+    $('d-attachments').innerHTML = attHtml;
     $('d-attachments').querySelectorAll('[data-curl]').forEach((b) => b.onclick = () => copyText(b.dataset.curl, 'curl 下载命令'));
 
     const ps = data.participants || [];

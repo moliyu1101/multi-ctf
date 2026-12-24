@@ -1,4 +1,11 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import {
+  challengeWorkDir,
+  pullChallengeAttachments,
+  safeFilename,
+  splitAttachments,
+} from "./attachments.js";
 import { saveConfig, sanitizeConfig } from "./config.js";
 import {
   buildEvidenceBundle,
@@ -7,8 +14,9 @@ import {
   saveEvidenceToDisk,
 } from "./export.js";
 
-const PLUGIN_VERSION = "2.2.1";
+const PLUGIN_VERSION = "2.3.0";
 const MAX_BODY_BYTES = 512 * 1024;
+const MAX_UPLOAD_BYTES = 52 * 1024 * 1024;
 const ROUTE_PREFIX = "/muteki-hive";
 
 function isLoopbackHostname(hostname) {
@@ -67,6 +75,31 @@ function queryParam(req, key) {
   } catch {
     return "";
   }
+}
+
+function readRawBody(req, maxBytes = MAX_UPLOAD_BYTES) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    let aborted = false;
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        try { req.destroy(); } catch {}
+        reject(new Error("附件超过 50MB 上限"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (!aborted) resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (err) => {
+      if (!aborted) reject(err);
+    });
+  });
 }
 
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
@@ -242,7 +275,7 @@ export async function dispatchSessionMessage(ctx, sessionId, text) {
   return { dispatched: false, error: "宿主未提供 sessionController 或活跃 agent.followup 服务" };
 }
 
-export function buildAutoKickoffMessage({ challengeName, challengeKey, joinResult, attachments }) {
+export function buildAutoKickoffMessage({ challengeName, challengeKey, joinResult, attachments, downloadedFiles }) {
   const title = challengeName || challengeKey;
   const intent = joinResult?.intent || joinResult?.claimed_intent || joinResult?.task || null;
   const lines = [
@@ -260,10 +293,16 @@ export function buildAutoKickoffMessage({ challengeName, challengeKey, joinResul
     }
   }
 
-  const attList = Array.isArray(attachments) ? attachments : [];
-  if (attList.length > 0) {
-    const names = attList.map((a) => a.filename || a.name || "attachment").join(", ");
-    lines.push(`本题包含二进制附件（${attList.length} 个）：${names}。请先调 \`hive_list_attachments\` 获取下载命令并在本机 shell 下载分析。`);
+  const downloaded = Array.isArray(downloadedFiles) ? downloadedFiles : [];
+  const { challengeAttachments } = splitAttachments(attachments);
+  if (downloaded.length > 0) {
+    lines.push(`已自动拉取并校验 ${downloaded.length} 个题目附件到本地工作区（请直接分析，无需重复下载）：`);
+    for (const f of downloaded) {
+      lines.push(`- \`${f.localPath}\` (${f.size} bytes${f.skipped ? "，已缓存" : ""})`);
+    }
+  } else if (challengeAttachments.length > 0) {
+    const names = challengeAttachments.map((a) => a.filename || a.name || "attachment").join(", ");
+    lines.push(`本题包含二进制附件（${challengeAttachments.length} 个）：${names}。请先调 \`hive_list_attachments\` 获取下载命令并在本机 shell 下载分析。`);
   }
 
   lines.push(
@@ -314,10 +353,62 @@ export async function uploadSessionTranscript({ ctx, client, getConfig, sessionI
 }
 
 export function registerHiveWebRoutes(ctx, deps) {
-  const { getConfig, setConfig, client, realtime, configOpts = {} } = deps;
+  const { getConfig, setConfig, client, realtime, ccbBackup, configOpts = {} } = deps;
   const webServer = serviceOf(ctx, "webServer");
   if (!webServer || typeof webServer.register !== "function") {
     return false;
+  }
+
+  async function resolveSessionCwd(sessionId, fallbackName, fallbackKey) {
+    if (sessionId) {
+      const store = serviceOf(ctx, "sessions");
+      const live = store?.get?.(sessionId);
+      const liveCwd = live?.header?.cwd;
+      if (typeof liveCwd === "string" && liveCwd.trim()) return liveCwd.trim();
+      const agent = serviceOf(ctx, "agents")?.get?.(sessionId);
+      const agentCwd = agent?.session?.header?.cwd;
+      if (typeof agentCwd === "string" && agentCwd.trim()) return agentCwd.trim();
+    }
+    return challengeWorkDir(configOpts.dshHome, fallbackName, fallbackKey);
+  }
+
+  async function createChallengeSession({ challengeName, challengeKey }) {
+    const controller = serviceOf(ctx, "sessionController");
+    if (!controller || typeof controller.create !== "function") {
+      throw new Error("当前宿主不支持 sessionController.create 自动建会话");
+    }
+    const workDir = challengeWorkDir(configOpts.dshHome, challengeName, challengeKey);
+    fs.mkdirSync(workDir, { recursive: true });
+    const created = await controller.create({ cwd: workDir });
+    const sessionId = String(created?.sessionId || "").trim();
+    if (!sessionId) throw new Error("创建会话失败：未返回 sessionId");
+    if (typeof controller.rename === "function" && challengeName) {
+      await controller.rename({ sessionId, title: String(challengeName).slice(0, 80) }).catch(() => null);
+    }
+    return { sessionId, workDir };
+  }
+
+  async function backupChallengeToCcb({ challenge, challengeKey, attachments, force = false }) {
+    if (!ccbBackup) return { ok: false, skipped: true, reason: "backup_unavailable" };
+    if (!force && !ccbBackup.isEnabledAndReady()) {
+      return { ok: false, skipped: true, reason: "backup_disabled" };
+    }
+    let chDoc = challenge;
+    if (!chDoc && challengeKey && typeof client.getChallengeDetail === "function") {
+      const detail = await client.getChallengeDetail(challengeKey).catch(() => null);
+      chDoc = detail?.challenge || detail;
+    }
+    const key = String(chDoc?.challenge_key || challengeKey || "").trim();
+    if (!chDoc || !key) return { ok: false, skipped: true, reason: "challenge_missing" };
+    const attSource = Array.isArray(attachments)
+      ? attachments
+      : await client.listAttachments(key, 10000).then(extractAttachmentsList).catch(() => []);
+    const { challengeAttachments } = splitAttachments(attSource);
+    return ccbBackup.syncChallenge({
+      challenge: chDoc,
+      attachments: challengeAttachments,
+      downloadBytes: (att) => client.downloadAttachmentBytes(key, att.id || att.attachment_id),
+    });
   }
 
   const csrfToken = crypto.randomBytes(24).toString("hex");
@@ -444,6 +535,7 @@ export function registerHiveWebRoutes(ctx, deps) {
 
       const autoClaim = body.autoClaim !== false;
       const autoStart = body.autoStart !== false;
+      const autoPull = body.autoPullAttachments !== false;
       const joinResult = await client.callTool(
         "hive_join",
         { challenge_key: challengeKey, auto_claim: autoClaim },
@@ -451,7 +543,7 @@ export function registerHiveWebRoutes(ctx, deps) {
       );
 
       const attachments = await client
-        .listAttachments(challengeKey, 6000)
+        .listAttachments(challengeKey, 8000)
         .then(extractAttachmentsList)
         .catch(() => []);
 
@@ -462,16 +554,34 @@ export function registerHiveWebRoutes(ctx, deps) {
         body.challengeName || binding?.challengeName || challengeKey,
       );
 
+      let downloaded = { dir: "", files: [] };
+      const { challengeAttachments } = splitAttachments(attachments);
+      if (autoPull && challengeAttachments.length > 0) {
+        const targetDir = await resolveSessionCwd(targetSessionId, challengeName, challengeKey);
+        downloaded = await pullChallengeAttachments({
+          client,
+          challengeKey,
+          targetDir,
+          attachments: challengeAttachments,
+        }).catch(() => ({ dir: targetDir, files: [] }));
+      }
+
       const kickoffText = buildAutoKickoffMessage({
         challengeName,
         challengeKey,
         joinResult,
-        attachments,
+        attachments: challengeAttachments,
+        downloadedFiles: downloaded.files,
       });
 
       let dispatch = { dispatched: false, method: null };
       if (autoStart) {
         dispatch = await dispatchSessionMessage(ctx, targetSessionId, kickoffText);
+      }
+
+      const backupScheduled = Boolean(ccbBackup && ccbBackup.isEnabledAndReady());
+      if (backupScheduled) {
+        backupChallengeToCcb({ challengeKey, attachments }).catch(() => null);
       }
 
       return sendJson(res, 200, {
@@ -480,6 +590,8 @@ export function registerHiveWebRoutes(ctx, deps) {
         binding,
         joinResult,
         attachments,
+        downloaded,
+        backupScheduled,
         dispatched: Boolean(dispatch.dispatched),
         dispatchMethod: dispatch.method || null,
         dispatchError: dispatch.dispatched ? null : (dispatch.error || null),
@@ -588,7 +700,16 @@ export function registerHiveWebRoutes(ctx, deps) {
       if (body.expected_flags !== undefined) payload.expected_flags = Number(body.expected_flags) || 1;
       if (body.auto_solve_on_flag !== undefined) payload.auto_solve_on_flag = Boolean(body.auto_solve_on_flag);
       const created = await client.publishChallenge(payload);
-      return sendJson(res, 200, { ok: true, result: created });
+      const chObj = created?.challenge || created || payload;
+      let backup = { skipped: true };
+      if (ccbBackup && ccbBackup.isEnabledAndReady()) {
+        backup = await backupChallengeToCcb({
+          challenge: { ...payload, ...chObj },
+          challengeKey: chObj?.challenge_key || "",
+          attachments: [],
+        }).catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return sendJson(res, 200, { ok: true, result: created, backup });
     } catch (err) {
       return sendJson(res, 400, {
         ok: false,
@@ -787,15 +908,192 @@ export function registerHiveWebRoutes(ctx, deps) {
     }
   }
 
+  async function handleStartSession(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      const body = await readJsonBody(req);
+      const challengeKey = String(body.challengeKey ?? body.challenge_key ?? "").trim();
+      if (!challengeKey) return sendJson(res, 400, { ok: false, error: "缺少 challengeKey" });
+      const challengeName = String(body.challengeName || challengeKey).trim();
+      const autoClaim = body.autoClaim !== false;
+
+      const { sessionId, workDir } = await createChallengeSession({ challengeName, challengeKey });
+      const attachments = await client
+        .listAttachments(challengeKey, 8000)
+        .then(extractAttachmentsList)
+        .catch(() => []);
+      const { challengeAttachments } = splitAttachments(attachments);
+
+      let downloaded = { dir: `${workDir}/attachments`, files: [] };
+      if (challengeAttachments.length > 0) {
+        downloaded = await pullChallengeAttachments({
+          client,
+          challengeKey,
+          targetDir: workDir,
+          attachments: challengeAttachments,
+        });
+      }
+
+      const joinResult = await client.callTool(
+        "hive_join",
+        { challenge_key: challengeKey, auto_claim: autoClaim },
+        sessionId,
+      );
+      const binding = typeof client.getSessionBinding === "function"
+        ? client.getSessionBinding(sessionId)
+        : null;
+
+      const kickoffText = buildAutoKickoffMessage({
+        challengeName,
+        challengeKey,
+        joinResult,
+        attachments: challengeAttachments,
+        downloadedFiles: downloaded.files,
+      });
+      const dispatch = await dispatchSessionMessage(ctx, sessionId, kickoffText);
+
+      const backupScheduled = Boolean(ccbBackup && ccbBackup.isEnabledAndReady());
+      if (backupScheduled) {
+        backupChallengeToCcb({ challengeKey, attachments }).catch(() => null);
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        sessionId,
+        workDir,
+        binding,
+        downloaded,
+        backupScheduled,
+        dispatched: Boolean(dispatch.dispatched),
+        dispatchMethod: dispatch.method || null,
+        dispatchError: dispatch.dispatched ? null : (dispatch.error || null),
+        kickoffText,
+      });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handlePullAttachments(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      const body = await readJsonBody(req);
+      const challengeKey = String(body.challengeKey || "").trim();
+      if (!challengeKey) return sendJson(res, 400, { ok: false, error: "缺少 challengeKey" });
+      const challengeName = String(body.challengeName || challengeKey).trim();
+      const sessionId = String(body.sessionId || "").trim();
+      const targetDir = await resolveSessionCwd(sessionId, challengeName, challengeKey);
+      const pulled = await pullChallengeAttachments({ client, challengeKey, targetDir });
+      return sendJson(res, 200, { ok: true, ...pulled });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handleDownloadAttachment(req, res) {
+    if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+    if (!isTrustedRequest(req)) return sendJson(res, 403, { ok: false, error: "forbidden origin" });
+    try {
+      const challengeKey = queryParam(req, "challengeKey");
+      const attId = queryParam(req, "attId");
+      const filename = safeFilename(queryParam(req, "filename") || `${attId}.bin`);
+      if (!challengeKey || !attId) return sendJson(res, 400, { ok: false, error: "缺少 challengeKey 或 attId" });
+      const { bytes, contentType } = await client.downloadAttachmentBytes(challengeKey, attId);
+      const safeAscii = filename.replace(/[^\x20-\x7E]/g, "_");
+      res.writeHead(200, {
+        "content-type": contentType || "application/octet-stream",
+        "content-disposition": `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+      });
+      res.end(bytes);
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handleUploadAttachment(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      const challengeKey = queryParam(req, "challengeKey");
+      const filename = safeFilename(queryParam(req, "filename") || "attachment.bin");
+      if (!challengeKey) return sendJson(res, 400, { ok: false, error: "缺少 challengeKey" });
+      const bytes = await readRawBody(req, MAX_UPLOAD_BYTES);
+      const contentType = String(req?.headers?.["content-type"] || "application/octet-stream");
+      const uploaded = await client.uploadAttachment(challengeKey, filename, bytes, contentType, 60000);
+
+      let backup = { skipped: true };
+      if (ccbBackup && ccbBackup.isEnabledAndReady()) {
+        backup = await backupChallengeToCcb({
+          challengeKey,
+          attachments: [{ id: uploaded.id || uploaded.attachment_id, filename, size: bytes.length, bytes }],
+        }).catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return sendJson(res, 200, { ok: true, attachment: uploaded, backup });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handleBackupCcb(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      const body = await readJsonBody(req);
+      const challengeKey = String(body.challengeKey || "").trim();
+      if (!challengeKey) return sendJson(res, 400, { ok: false, error: "缺少 challengeKey" });
+      const result = await backupChallengeToCcb({ challengeKey, force: true });
+      return sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handleBackupTest(req, res) {
+    if (!checkPostAuth(req, res)) return;
+    try {
+      if (!ccbBackup) return sendJson(res, 501, { ok: false, error: "backup client unavailable" });
+      const body = await readJsonBody(req);
+      const hasOverride = body && typeof body === "object" && Object.keys(body).length > 0;
+      const result = await ccbBackup.testConnection(hasOverride ? body : null);
+      return sendJson(res, 200, { ok: Boolean(result.ok), result });
+    } catch (err) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const routes = [
     ["csrf", handleCsrf],
     ["state", handleState],
+    ["start-session", handleStartSession],
     ["join", handleJoin],
     ["leave", handleLeave],
     ["directive", handleDirective],
     ["export", handleExport],
     ["export-save", handleExportSave],
     ["upload-transcript", handleUploadTranscript],
+    ["pull-attachments", handlePullAttachments],
+    ["download-attachment", handleDownloadAttachment],
+    ["upload-attachment", handleUploadAttachment],
+    ["backup-ccb", handleBackupCcb],
+    ["backup-test", handleBackupTest],
     ["config", handleConfig],
     ["test", handleTest],
     ["publish", handlePublish],

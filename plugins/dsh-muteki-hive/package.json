@@ -1,7 +1,7 @@
 {
   "name": "dsh-muteki-hive",
-  "version": "2.2.1",
-  "description": "Muteki Hive 协同蜂群插件（DeepSeek Harness Desktop）：内置 22 个 hive_* 工具、双向平台实时推送（出 Flag 自动停机 / 平台指令直达终端）、一键自动加入、比赛证据对话导出。",
+  "version": "2.3.0",
+  "description": "Muteki Hive 协同蜂群插件（DeepSeek Harness Desktop）：一键新建会话开解、自动拉取校验附件、双向实时推送、比赛证据导出、自动备份至外部 CCB 平台。",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -43,7 +43,7 @@
     "manifestVersion": 1,
     "id": "dsh-muteki-hive",
     "name": "Muteki Hive 协同蜂群",
-    "version": "2.2.1",
+    "version": "2.3.0",
     "repo": "https://github.com/moliyu1101/multi-ctf",
     "permissions": [
       "network",
@@ -61,6 +61,6 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/hive-client.js && node --check lib/tools.js && node --check lib/prompt.js && node --check lib/web-routes.js && node --check lib/realtime.js && node --check lib/export.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/hive-client.js && node --check lib/tools.js && node --check lib/prompt.js && node --check lib/web-routes.js && node --check lib/realtime.js && node --check lib/export.js && node --check lib/attachments.js && node --check lib/ccb-backup.js"
   }
 }
