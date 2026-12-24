@@ -3,7 +3,7 @@ import { createHiveClient } from "./lib/hive-client.js";
 import { buildHiveSystemPrompt } from "./lib/prompt.js";
 import { createRealtimeBridge } from "./lib/realtime.js";
 import { registerHiveTools } from "./lib/tools.js";
-import { cancelSession, dispatchSessionMessage, registerHiveWebRoutes } from "./lib/web-routes.js";
+import { cancelSession, dispatchSessionMessage, registerHiveWebRoutes, uploadSessionTranscript } from "./lib/web-routes.js";
 
 export const name = "dsh-muteki-hive";
 export const inject = ["tools"];
@@ -51,6 +51,15 @@ export function apply(ctx, config = {}) {
     getConfig,
     dispatchMessage: dispatchSessionMessage,
     cancelSession,
+    onSolvedTranscriptSync: (sessionKey, binding) =>
+      uploadSessionTranscript({
+        ctx,
+        client,
+        getConfig,
+        sessionId: sessionKey,
+        runId: binding?.runId,
+        challengeKey: binding?.challengeKey,
+      }).catch(() => null),
     ...(typeof configOpts.pollIntervalMs === "number" ? { pollIntervalMs: configOpts.pollIntervalMs } : {}),
     ...(typeof configOpts.enableSse === "boolean" ? { enableSse: configOpts.enableSse } : {}),
     ...(typeof configOpts.stopDelayMs === "number" ? { stopDelayMs: configOpts.stopDelayMs } : {}),
