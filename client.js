@@ -1,0 +1,1554 @@
+/* Muteki Hive 协同蜂群 (dsh-muteki-hive) Web / Desktop Client
+ *
+ * 四个原生界面入口：
+ *  1. conversation.session.header.actions — 对话页顶部 Hive 状态按钮 + 右侧滑出协同抽屉（Portal 到 body）
+ *  2. conversation.input.dock             — 输入框底部可点击实时状态胶囊（点开同会话抽屉）
+ *  3. conversation.view                   — 会话内「Muteki Hive」完整标签页工作台
+ *  4. sidebar.panellist + main            — 侧栏蜂巢图标全局工作台
+ *
+ * 一键自动加入：点击「让本会话加入」直接调用宿主 /muteki-hive/join：
+ * 绑定当前会话 Mcp-Session-Id → 调 hive_join(auto_claim=true) → 通过 sessionController.prompt 自动开工！
+ */
+window.__ModuleLoader__.load({
+  id: "dsh-muteki-hive",
+  factory: (require) => {
+    var module = { exports: {} };
+    var exports = module.exports;
+    Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+
+    var React = require("react");
+    var ReactDOM = null;
+    try { ReactDOM = require("react-dom"); } catch (e) {}
+    var h = React.createElement;
+    var useState = React.useState;
+    var useEffect = React.useEffect;
+    var useCallback = React.useCallback;
+
+    var PLUGIN_ID = "dsh-muteki-hive";
+    var PANEL_ID = "muteki-hive-panel";
+    var TAB_LABEL = "Muteki Hive";
+    var API_BASE = "/muteki-hive";
+    var DRAWER_EVENT = "dsh-muteki-hive:toggle-drawer";
+    var BINDING_EVENT = "dsh-muteki-hive:binding-changed";
+    var POLL_MS = 8000;
+    var CHIP_POLL_MS = 10000;
+    var TOAST_MS = 3500;
+
+    var CATEGORIES = ["web", "pwn", "rev", "crypto", "misc", "forensics"];
+    var CATEGORY_LABEL = {
+      web: "Web",
+      pwn: "Pwn",
+      rev: "Rev",
+      reverse: "Rev",
+      crypto: "Crypto",
+      misc: "Misc",
+      forensics: "Forensics",
+    };
+    var STATUS_FILTERS = [
+      ["all", "全部"],
+      ["active", "进行中"],
+      ["pending_flag", "待验 Flag"],
+      ["solved", "已解出"],
+    ];
+    var STATUS_LABEL = {
+      active: "进行中",
+      pending_flag: "待验 Flag",
+      solved: "已解出",
+      finished: "已结束",
+    };
+    var ORCHESTRATE_MODES = [
+      ["auto", "auto（Playbook + LLM）"],
+      ["playbook", "playbook（内置规则）"],
+      ["llm", "llm（动态模型规划）"],
+      ["none", "none（仅人工拆解）"],
+    ];
+
+    var CSS = [
+      "body{--mh-bg:#f7f9fc;--mh-panel:#ffffff;--mh-card:#f9fbff;--mh-border:#dce5f0;--mh-border-strong:#bfd0e4;--mh-ink:#0f1f33;--mh-ink-2:#2c425a;--mh-muted:#60748b;--mh-accent:#f59e0b;--mh-accent-2:#d97706;--mh-accent-soft:rgba(245,158,11,.12);--mh-ok:#16a34a;--mh-ok-soft:rgba(22,163,74,.12);--mh-warn:#d97706;--mh-warn-soft:rgba(217,119,6,.12);--mh-err:#dc2626;--mh-err-soft:rgba(220,38,38,.12);--mh-info:#2563eb;--mh-info-soft:rgba(37,99,235,.1);--mh-input:#ffffff}",
+      "body[data-ds-dark-theme]{--mh-bg:#0d1320;--mh-panel:#121b2d;--mh-card:#162238;--mh-border:rgba(148,163,184,.2);--mh-border-strong:rgba(148,163,184,.36);--mh-ink:#edf2f7;--mh-ink-2:#cbd5e1;--mh-muted:#94a3b8;--mh-accent:#fbbf24;--mh-accent-2:#f59e0b;--mh-accent-soft:rgba(251,191,36,.15);--mh-ok:#22c55e;--mh-ok-soft:rgba(34,197,94,.16);--mh-warn:#f59e0b;--mh-warn-soft:rgba(245,158,11,.16);--mh-err:#f87171;--mh-err-soft:rgba(248,113,113,.16);--mh-info:#60a5fa;--mh-info-soft:rgba(96,165,250,.15);--mh-input:#0f172a}",
+      "@keyframes mhPulse{0%,100%{opacity:1}50%{opacity:.45}}",
+      ".mh-dock-wrap{display:flex;justify-content:center;width:100%}",
+      ".mh-chip,.mh-dock{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--mh-border);background:var(--mh-panel);color:var(--mh-ink-2);font-size:11.5px;line-height:18px;white-space:nowrap;user-select:none;cursor:pointer;font-family:inherit;transition:background .15s,border-color .15s}",
+      ".mh-chip:hover,.mh-dock:hover{border-color:var(--mh-border-strong);background:var(--mh-card)}",
+      ".mh-chip.is-ok,.mh-dock.is-ok{border-color:rgba(34,197,94,.45);background:var(--mh-ok-soft);color:var(--mh-ok)}",
+      ".mh-chip.is-warn,.mh-dock.is-warn{border-color:rgba(245,158,11,.45);background:var(--mh-warn-soft);color:var(--mh-warn)}",
+      ".mh-chip.is-err,.mh-dock.is-err{border-color:rgba(239,68,68,.45);background:var(--mh-err-soft);color:var(--mh-err)}",
+      ".mh-chip.is-info,.mh-dock.is-info{border-color:rgba(59,130,246,.42);background:var(--mh-info-soft);color:var(--mh-info)}",
+      ".mh-dock{font-size:11px;line-height:16px}",
+      ".mh-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--mh-muted)}",
+      ".mh-dot.is-ok{background:var(--mh-ok)}",
+      ".mh-dot.is-warn{background:var(--mh-warn)}",
+      ".mh-dot.is-err{background:var(--mh-err)}",
+      ".mh-dot.is-info{background:var(--mh-info)}",
+      ".mh-dot.is-pulse{animation:mhPulse 1.6s ease-in-out infinite}",
+      ".mh-backdrop{position:fixed;inset:0;z-index:9900;background:rgba(2,6,23,.45);backdrop-filter:blur(2px);display:flex;justify-content:flex-end}",
+      ".mh-drawer{width:min(460px,96vw);height:100vh;display:flex;flex-direction:column;background:var(--mh-bg);border-left:1px solid var(--mh-border-strong);box-shadow:-16px 0 42px rgba(0,0,0,.38)}",
+      ".mh-drawer-bar{flex:none;display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--mh-border);background:var(--mh-panel);font-size:12px;color:var(--mh-muted)}",
+      ".mh-root,.mh-root *{box-sizing:border-box}",
+      ".mh-root{display:flex;flex-direction:column;flex:1;min-height:0;background:var(--mh-bg);color:var(--mh-ink);font-size:13px;line-height:1.5;font-family:var(--dsw-font-family,system-ui,-apple-system,'Segoe UI',sans-serif)}",
+      ".mh-header{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--mh-border);background:var(--mh-panel)}",
+      ".mh-brand{display:flex;align-items:center;gap:10px}",
+      ".mh-brand-icon{display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:var(--mh-accent-soft);color:var(--mh-accent-2)}",
+      ".mh-title{font-size:15px;font-weight:700;margin:0;color:var(--mh-ink)}",
+      ".mh-sub{font-size:11px;color:var(--mh-muted);margin:1px 0 0}",
+      ".mh-header-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
+      ".mh-session-strip{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--mh-border);background:var(--mh-card);font-size:12px}",
+      ".mh-session-strip.is-joined{background:var(--mh-ok-soft);border-bottom-color:rgba(34,197,94,.35)}",
+      ".mh-nav{flex:none;display:flex;gap:4px;padding:0 16px;border-bottom:1px solid var(--mh-border);background:var(--mh-panel)}",
+      ".mh-tab{padding:9px 14px;font-size:12.5px;font-weight:500;color:var(--mh-muted);border:none;border-bottom:2px solid transparent;background:transparent;cursor:pointer;font-family:inherit}",
+      ".mh-tab:hover{color:var(--mh-ink)}",
+      ".mh-tab.is-active{color:var(--mh-ink);border-bottom-color:var(--mh-accent);font-weight:600}",
+      ".mh-body{flex:1;min-height:0;overflow-y:auto;padding:14px 16px 28px;display:flex;flex-direction:column;gap:12px}",
+      ".mh-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
+      ".mh-between{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}",
+      ".mh-card{border:1px solid var(--mh-border);border-radius:10px;background:var(--mh-panel);padding:12px 14px;display:flex;flex-direction:column;gap:8px}",
+      ".mh-card.is-soft{background:var(--mh-card)}",
+      ".mh-card.is-current{border-color:rgba(34,197,94,.55);box-shadow:0 0 0 1px rgba(34,197,94,.2)}",
+      ".mh-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 12px;border-radius:7px;border:1px solid var(--mh-border);background:var(--mh-panel);color:var(--mh-ink);font-size:12px;font-weight:500;line-height:1.3;cursor:pointer;font-family:inherit;text-decoration:none;white-space:nowrap}",
+      ".mh-btn:hover:not(:disabled){border-color:var(--mh-border-strong);background:var(--mh-card)}",
+      ".mh-btn:disabled{opacity:.5;cursor:not-allowed}",
+      ".mh-btn.is-primary{border-color:var(--mh-accent-2);background:var(--mh-accent);color:#111827;font-weight:700}",
+      ".mh-btn.is-primary:hover:not(:disabled){background:var(--mh-accent-2);color:#fff}",
+      ".mh-btn.is-danger{border-color:rgba(220,38,38,.45);color:var(--mh-err);background:transparent}",
+      ".mh-btn.is-sm{padding:4px 9px;font-size:11.5px;border-radius:6px}",
+      ".mh-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--mh-border);background:var(--mh-card);color:var(--mh-ink-2)}",
+      ".mh-pill.is-ok{border-color:rgba(34,197,94,.4);background:var(--mh-ok-soft);color:var(--mh-ok)}",
+      ".mh-pill.is-warn{border-color:rgba(245,158,11,.45);background:var(--mh-warn-soft);color:var(--mh-warn)}",
+      ".mh-pill.is-err{border-color:rgba(239,68,68,.45);background:var(--mh-err-soft);color:var(--mh-err)}",
+      ".mh-pill.is-info{border-color:rgba(59,130,246,.38);background:var(--mh-info-soft);color:var(--mh-info)}",
+      ".mh-pill.is-btn{cursor:pointer;font-family:inherit}",
+      ".mh-pill.is-active{border-color:var(--mh-accent-2);background:var(--mh-accent-soft);color:var(--mh-ink)}",
+      ".mh-field{display:flex;flex-direction:column;gap:4px}",
+      ".mh-label{font-size:11.5px;font-weight:600;color:var(--mh-ink-2)}",
+      ".mh-input,.mh-select,.mh-textarea{width:100%;padding:7px 10px;border-radius:7px;border:1px solid var(--mh-border);background:var(--mh-input);color:var(--mh-ink);font-size:12.5px;font-family:inherit;outline:none}",
+      ".mh-input:focus,.mh-select:focus,.mh-textarea:focus{border-color:var(--mh-accent)}",
+      ".mh-textarea{min-height:84px;resize:vertical;line-height:1.45}",
+      ".mh-grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}",
+      ".mh-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;word-break:break-all}",
+      ".mh-muted{color:var(--mh-muted);font-size:11.5px}",
+      ".mh-banner{padding:9px 12px;border-radius:8px;font-size:12px;border:1px solid var(--mh-border);background:var(--mh-card)}",
+      ".mh-banner.is-ok{border-color:rgba(34,197,94,.42);background:var(--mh-ok-soft);color:var(--mh-ok)}",
+      ".mh-banner.is-warn{border-color:rgba(245,158,11,.42);background:var(--mh-warn-soft);color:var(--mh-warn)}",
+      ".mh-banner.is-err{border-color:rgba(239,68,68,.42);background:var(--mh-err-soft);color:var(--mh-err)}",
+      ".mh-detail{margin-top:4px;padding-top:10px;border-top:1px dashed var(--mh-border);display:flex;flex-direction:column;gap:8px}",
+      ".mh-detail-sec{font-size:11.5px;font-weight:700;color:var(--mh-ink-2);margin:0 0 4px}",
+      ".mh-list-item{padding:6px 8px;border-radius:6px;background:var(--mh-card);border:1px solid var(--mh-border);font-size:11.5px;margin-bottom:4px}",
+      ".mh-toast{position:fixed;right:20px;bottom:20px;z-index:9999;padding:9px 14px;border-radius:8px;background:#111827;color:#f8fafc;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.38)}",
+      ".mh-toast.is-err{background:#991b1b}",
+      ".mh-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;user-select:none}",
+      ".mh-empty{text-align:center;padding:28px 14px;color:var(--mh-muted);font-size:12.5px;border:1px dashed var(--mh-border);border-radius:10px}",
+    ].join("\n");
+
+    function installStyles() {
+      var style = document.createElement("style");
+      style.setAttribute("data-plugin", PLUGIN_ID);
+      style.textContent = CSS;
+      document.head.appendChild(style);
+      return function () {
+        if (style.parentNode) style.parentNode.removeChild(style);
+      };
+    }
+
+    function renderPortal(node) {
+      if (ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && document.body) {
+        return ReactDOM.createPortal(node, document.body);
+      }
+      return node;
+    }
+
+    function resolveSessionId(props) {
+      if (props) {
+        if (typeof props.sessionId === "string" && props.sessionId.trim()) return props.sessionId.trim();
+        if (typeof props.conversationId === "string" && props.conversationId.trim()) return props.conversationId.trim();
+        if (props.session && typeof props.session.id === "string" && props.session.id.trim()) return props.session.id.trim();
+      }
+      return "";
+    }
+
+    function shortSession(id) {
+      var s = String(id || "");
+      if (s.length <= 16) return s;
+      return s.slice(0, 6) + "…" + s.slice(-6);
+    }
+
+    function emitBindingChanged() {
+      try {
+        window.dispatchEvent(new CustomEvent(BINDING_EVENT));
+      } catch (e) {}
+    }
+
+    function emitToggleDrawer(sessionId, tab) {
+      try {
+        window.dispatchEvent(new CustomEvent(DRAWER_EVENT, { detail: { sessionId: sessionId || "", tab: tab || "" } }));
+      } catch (e) {}
+    }
+
+    var cachedCsrf = "";
+    function getCsrf(force) {
+      if (cachedCsrf && !force) return Promise.resolve(cachedCsrf);
+      return fetch(API_BASE + "/csrf", { headers: { accept: "application/json" } })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          cachedCsrf = d && d.token ? String(d.token) : "";
+          return cachedCsrf;
+        })
+        .catch(function () { return ""; });
+    }
+
+    function apiGet(path) {
+      return fetch(API_BASE + "/" + path, { headers: { accept: "application/json" } })
+        .then(function (r) { return r.json(); })
+        .catch(function (err) {
+          return { ok: false, error: "请求失败：" + ((err && err.message) || String(err)) };
+        });
+    }
+
+    function apiPost(path, payload) {
+      function send(tok) {
+        var headers = { "content-type": "application/json", accept: "application/json" };
+        if (tok) headers["x-dsh-csrf"] = tok;
+        return fetch(API_BASE + "/" + path, {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify(payload || {}),
+        });
+      }
+      return getCsrf(false)
+        .then(function (tok) { return send(tok); })
+        .then(function (res) {
+          if (res.status === 403) {
+            return getCsrf(true).then(function (tok2) { return send(tok2); });
+          }
+          return res;
+        })
+        .then(function (res) {
+          return res.json().catch(function () {
+            return { ok: false, error: "响应解析失败 (HTTP " + res.status + ")" };
+          });
+        })
+        .catch(function (err) {
+          return { ok: false, error: "通道不可达：" + ((err && err.message) || String(err)) };
+        });
+    }
+
+    function HoneycombIcon(props) {
+      var size = (props && props.size) || 16;
+      return h(
+        "svg",
+        { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.9, strokeLinejoin: "round" },
+        h("path", { d: "M12 2.5 19.5 6.8v8.6L12 19.7 4.5 15.4V6.8L12 2.5z" }),
+        h("path", { d: "M12 7.2 15.6 9.3v4.2L12 15.6 8.4 13.5V9.3L12 7.2z" }),
+      );
+    }
+
+    function challengeKeyOf(ch) {
+      return String((ch && (ch.challenge_key || ch.key || ch.id)) || "");
+    }
+
+    function statusMeta(status) {
+      if (status === "connected") return { cls: "is-ok", dot: "is-ok", text: "已连接" };
+      if (status === "unconfigured") return { cls: "is-warn", dot: "is-warn", text: "未配置" };
+      if (status === "disabled") return { cls: "", dot: "", text: "已禁用" };
+      return { cls: "is-err", dot: "is-err is-pulse", text: "离线" };
+    }
+
+    function stateQueryPath(sessionId) {
+      return sessionId ? "state?sessionId=" + encodeURIComponent(sessionId) : "state";
+    }
+
+    function useHiveSummary(sessionId) {
+      var pair = useState(null);
+      var state = pair[0];
+      var setState = pair[1];
+
+      useEffect(function () {
+        var alive = true;
+        function load() {
+          if (typeof document !== "undefined" && document.hidden) return;
+          apiGet(stateQueryPath(sessionId)).then(function (data) {
+            if (alive && data && data.ok) setState(data);
+          });
+        }
+        load();
+        var timer = setInterval(load, CHIP_POLL_MS);
+        window.addEventListener(BINDING_EVENT, load);
+        return function () {
+          alive = false;
+          clearInterval(timer);
+          window.removeEventListener(BINDING_EVENT, load);
+        };
+      }, [sessionId]);
+
+      return state;
+    }
+
+    /* ---------------- 主工作台组件 ---------------- */
+    function HiveWorkbench(props) {
+      var propSessionId = resolveSessionId(props);
+      var inputActions = props && props.inputActions ? props.inputActions : null;
+      var inDrawer = Boolean(props && props.inDrawer);
+      var onRequestClose = props && typeof props.onClose === "function" ? props.onClose : null;
+      var initialTab = (props && props.initialTab) || "board";
+
+      var tabPair = useState(initialTab);
+      var tab = tabPair[0];
+      var setTab = tabPair[1];
+
+      var statePair = useState(null);
+      var state = statePair[0];
+      var setState = statePair[1];
+
+      var filterPair = useState("all");
+      var statusFilter = filterPair[0];
+      var setStatusFilter = filterPair[1];
+
+      var loadingPair = useState(false);
+      var loading = loadingPair[0];
+      var setLoading = loadingPair[1];
+
+      var joiningPair = useState("");
+      var joiningKey = joiningPair[0];
+      var setJoiningKey = joiningPair[1];
+
+      var leavingPair = useState(false);
+      var leaving = leavingPair[0];
+      var setLeaving = leavingPair[1];
+
+      var toastPair = useState(null);
+      var toast = toastPair[0];
+      var setToast = toastPair[1];
+
+      var expandedPair = useState("");
+      var expandedKey = expandedPair[0];
+      var setExpandedKey = expandedPair[1];
+
+      var detailsPair = useState({});
+      var detailsMap = detailsPair[0];
+      var setDetailsMap = detailsPair[1];
+
+      var detailBusyPair = useState("");
+      var detailBusy = detailBusyPair[0];
+      var setDetailBusy = detailBusyPair[1];
+
+      // Settings form state
+      var formInitPair = useState(false);
+      var formInited = formInitPair[0];
+      var setFormInited = formInitPair[1];
+
+      var cfgUrlPair = useState("");
+      var cfgUrl = cfgUrlPair[0];
+      var setCfgUrl = cfgUrlPair[1];
+
+      var cfgTokenPair = useState("");
+      var cfgToken = cfgTokenPair[0];
+      var setCfgToken = cfgTokenPair[1];
+
+      var cfgLabelPair = useState("");
+      var cfgLabel = cfgLabelPair[0];
+      var setCfgLabel = cfgLabelPair[1];
+
+      var cfgSkillsPair = useState(["web", "pwn", "rev", "crypto", "misc"]);
+      var cfgSkills = cfgSkillsPair[0];
+      var setCfgSkills = cfgSkillsPair[1];
+
+      var cfgEnabledPair = useState(true);
+      var cfgEnabled = cfgEnabledPair[0];
+      var setCfgEnabled = cfgEnabledPair[1];
+
+      var cfgPromptPair = useState(true);
+      var cfgPrompt = cfgPromptPair[0];
+      var setCfgPrompt = cfgPromptPair[1];
+
+      var cfgAutoStopPair = useState(true);
+      var cfgAutoStop = cfgAutoStopPair[0];
+      var setCfgAutoStop = cfgAutoStopPair[1];
+
+      var cfgCandNotifyPair = useState(true);
+      var cfgCandNotify = cfgCandNotifyPair[0];
+      var setCfgCandNotify = cfgCandNotifyPair[1];
+
+      var dirTargetPair = useState("");
+      var dirTarget = dirTargetPair[0];
+      var setDirTarget = dirTargetPair[1];
+
+      var dirActionPair = useState("message");
+      var dirAction = dirActionPair[0];
+      var setDirAction = dirActionPair[1];
+
+      var dirMsgPair = useState("");
+      var dirMsg = dirMsgPair[0];
+      var setDirMsg = dirMsgPair[1];
+
+      var dirBusyPair = useState(false);
+      var dirBusy = dirBusyPair[0];
+      var setDirBusy = dirBusyPair[1];
+
+      var seenNotifRef = React.useRef("");
+
+      var diagPair = useState(null);
+      var diag = diagPair[0];
+      var setDiag = diagPair[1];
+
+      var saveBusyPair = useState(false);
+      var saveBusy = saveBusyPair[0];
+      var setSaveBusy = saveBusyPair[1];
+
+      // Publish form state
+      var pubNamePair = useState("");
+      var pubName = pubNamePair[0];
+      var setPubName = pubNamePair[1];
+
+      var pubCatPair = useState("web");
+      var pubCat = pubCatPair[0];
+      var setPubCat = pubCatPair[1];
+
+      var pubTargetPair = useState("");
+      var pubTarget = pubTargetPair[0];
+      var setPubTarget = pubTargetPair[1];
+
+      var pubFlagFmtPair = useState("flag{...}");
+      var pubFlagFmt = pubFlagFmtPair[0];
+      var setPubFlagFmt = pubFlagFmtPair[1];
+
+      var pubOrchPair = useState("auto");
+      var pubOrch = pubOrchPair[0];
+      var setPubOrch = pubOrchPair[1];
+
+      var pubDescPair = useState("");
+      var pubDesc = pubDescPair[0];
+      var setPubDesc = pubDescPair[1];
+
+      var pubBusyPair = useState(false);
+      var pubBusy = pubBusyPair[0];
+      var setPubBusy = pubBusyPair[1];
+
+      var pubResultPair = useState(null);
+      var pubResult = pubResultPair[0];
+      var setPubResult = pubResultPair[1];
+
+      function notify(msg, isErr) {
+        setToast({ text: String(msg), err: Boolean(isErr) });
+        setTimeout(function () {
+          setToast(function (prev) { return prev && prev.text === String(msg) ? null : prev; });
+        }, TOAST_MS);
+      }
+
+      var refresh = useCallback(function (manual) {
+        if (manual) setLoading(true);
+        return apiGet(stateQueryPath(propSessionId)).then(function (data) {
+          if (manual) setLoading(false);
+          if (data && data.ok) {
+            setState(data);
+            if (!formInited && data.config) {
+              setCfgUrl(data.config.url || "");
+              setCfgLabel(data.config.agentLabel || "");
+              setCfgSkills(Array.isArray(data.config.skills) ? data.config.skills : []);
+              setCfgEnabled(data.config.enabled !== false);
+              setCfgPrompt(data.config.autoInjectPrompt !== false);
+              setCfgAutoStop(data.config.autoStopOnSolved !== false);
+              setCfgCandNotify(data.config.notifyOnCandidateFlag !== false);
+              setFormInited(true);
+            }
+            if (Array.isArray(data.notifications) && data.notifications.length > 0) {
+              var latest = data.notifications[0];
+              if (latest && latest.id && latest.id !== seenNotifRef.current) {
+                var wasInit = Boolean(seenNotifRef.current);
+                seenNotifRef.current = latest.id;
+                if (wasInit) notify(latest.title + "：" + latest.message, latest.kind === "flag_rejected");
+              }
+            }
+          } else if (manual) {
+            notify((data && data.error) || "刷新失败", true);
+          }
+        });
+      }, [formInited, propSessionId]);
+
+      useEffect(function () {
+        refresh(false);
+        var timer = setInterval(function () {
+          if (typeof document !== "undefined" && document.hidden) return;
+          refresh(false);
+        }, POLL_MS);
+        return function () { clearInterval(timer); };
+      }, [refresh]);
+
+      var effectiveSessionId = propSessionId || (state && state.sessionId) || "";
+      var binding = state && state.binding ? state.binding : null;
+
+      function loadDetail(ch) {
+        var ck = challengeKeyOf(ch);
+        var runId = String((ch && ch.run_id) || "");
+        setDetailBusy(ck);
+        apiPost("challenge-detail", { runId: runId, challengeKey: ck }).then(function (res) {
+          setDetailBusy("");
+          if (res && res.ok) {
+            setDetailsMap(function (prev) {
+              var next = Object.assign({}, prev);
+              next[ck] = res;
+              return next;
+            });
+          } else {
+            notify((res && res.error) || "读取详情失败", true);
+          }
+        });
+      }
+
+      function toggleExpand(ch) {
+        var ck = challengeKeyOf(ch);
+        if (expandedKey === ck) {
+          setExpandedKey("");
+          return;
+        }
+        setExpandedKey(ck);
+        loadDetail(ch);
+      }
+
+      function handleJoin(ch, autoStart) {
+        var ck = challengeKeyOf(ch);
+        var name = String((ch && ch.name) || ck);
+        if (!ck) return notify("缺少 challenge_key", true);
+        setJoiningKey(ck);
+        apiPost("join", {
+          sessionId: effectiveSessionId,
+          challengeKey: ck,
+          challengeName: name,
+          autoClaim: true,
+          autoStart: autoStart !== false,
+        }).then(function (res) {
+          setJoiningKey("");
+          if (!res || !res.ok) {
+            return notify((res && res.error) || "自动加入失败", true);
+          }
+          emitBindingChanged();
+          if (autoStart !== false) {
+            if (res.dispatched) {
+              notify("已自动加入「" + name + "」并启动解题", false);
+              if (inDrawer && onRequestClose) {
+                setTimeout(onRequestClose, 600);
+              }
+            } else if (inputActions && typeof inputActions.setDraft === "function" && typeof inputActions.submit === "function") {
+              inputActions.setDraft(res.kickoffText || "");
+              inputActions.submit();
+              notify("已加入「" + name + "」并通过会话输入自动开工", false);
+              if (inDrawer && onRequestClose) {
+                setTimeout(onRequestClose, 600);
+              }
+            } else {
+              notify("已加入房间「" + name + "」（" + (res.dispatchError || "请在对话中发消息开始") + "）", false);
+            }
+          } else {
+            notify("本会话已绑定到「" + name + "」并认领任务", false);
+          }
+          refresh(false);
+        });
+      }
+
+      function handleLeave() {
+        setLeaving(true);
+        apiPost("leave", {
+          sessionId: effectiveSessionId,
+          handoff: "用户从 DSH 会话界面手动离开房间",
+        }).then(function (res) {
+          setLeaving(false);
+          if (res && res.ok) {
+            emitBindingChanged();
+            notify("已离开房间并释放任务租约", false);
+            refresh(false);
+          } else {
+            notify((res && res.error) || "离开失败", true);
+          }
+        });
+      }
+
+      function handleOrchestrate(ch) {
+        var runId = String((ch && ch.run_id) || "");
+        if (!runId) return notify("缺少 run_id", true);
+        setDetailBusy(challengeKeyOf(ch));
+        apiPost("orchestrate", { runId: runId }).then(function (res) {
+          setDetailBusy("");
+          if (res && res.ok) {
+            notify("已触发自动编排补队列", false);
+            loadDetail(ch);
+            refresh(false);
+          } else {
+            notify((res && res.error) || "编排失败", true);
+          }
+        });
+      }
+
+      function handleDelete(ch) {
+        var ck = challengeKeyOf(ch);
+        if (!window.confirm("确定删除题目「" + ((ch && ch.name) || ck) + "」？此操作不可撤销。")) return;
+        apiPost("delete-challenge", { challengeKey: ck }).then(function (res) {
+          if (res && res.ok) {
+            notify("已删除题目", false);
+            if (expandedKey === ck) setExpandedKey("");
+            emitBindingChanged();
+            refresh(false);
+          } else {
+            notify((res && res.error) || "删除失败（需 admin 权限）", true);
+          }
+        });
+      }
+
+      function toggleSkill(skill) {
+        setCfgSkills(function (prev) {
+          return prev.indexOf(skill) >= 0
+            ? prev.filter(function (s) { return s !== skill; })
+            : prev.concat([skill]);
+        });
+      }
+
+      function handleSaveConfig(clearToken) {
+        setSaveBusy(true);
+        var payload = {
+          enabled: cfgEnabled,
+          url: cfgUrl,
+          agentLabel: cfgLabel,
+          skills: cfgSkills,
+          autoInjectPrompt: cfgPrompt,
+          autoStopOnSolved: cfgAutoStop,
+          notifyOnCandidateFlag: cfgCandNotify,
+        };
+        if (clearToken) payload.clearToken = true;
+        else if (cfgToken.trim()) payload.token = cfgToken.trim();
+
+        apiPost("config", payload).then(function (res) {
+          setSaveBusy(false);
+          if (res && res.ok) {
+            setCfgToken("");
+            setDiag(res.diag || null);
+            emitBindingChanged();
+            notify(clearToken ? "已清除 Token" : (res.diag && res.diag.ok ? "保存并连接成功" : "已保存配置"), false);
+            refresh(false);
+          } else {
+            notify((res && res.error) || "保存失败", true);
+          }
+        });
+      }
+
+      function handleTestOnly() {
+        setSaveBusy(true);
+        var payload = { url: cfgUrl };
+        if (cfgToken.trim()) payload.token = cfgToken.trim();
+        apiPost("test", payload).then(function (res) {
+          setSaveBusy(false);
+          setDiag((res && res.diag) || { ok: false, error: (res && res.error) || "测试失败" });
+          if (res && res.ok) notify("连接正常 (" + res.diag.latencyMs + "ms)", false);
+          else notify((res && res.diag && res.diag.error) || (res && res.error) || "测试失败", true);
+        });
+      }
+
+      function handlePublish(ev) {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        if (!pubName.trim() || !pubDesc.trim()) {
+          return notify("请填写题目名称和题面描述", true);
+        }
+        setPubBusy(true);
+        apiPost("publish", {
+          name: pubName.trim(),
+          category: pubCat,
+          target: pubTarget.trim(),
+          flag_format: pubFlagFmt.trim(),
+          orchestrate_mode: pubOrch,
+          description: pubDesc.trim(),
+        }).then(function (res) {
+          setPubBusy(false);
+          if (res && res.ok) {
+            setPubResult(res.result || res);
+            setPubName("");
+            setPubTarget("");
+            setPubDesc("");
+            notify("题目发布成功", false);
+            refresh(false);
+          } else {
+            notify((res && res.error) || "发布失败", true);
+          }
+        });
+      }
+
+      function handleExportDownload(format, ch) {
+        var qs = [];
+        qs.push("format=" + encodeURIComponent(format || "md"));
+        if (effectiveSessionId) qs.push("sessionId=" + encodeURIComponent(effectiveSessionId));
+        if (ch && ch.run_id) qs.push("runId=" + encodeURIComponent(ch.run_id));
+        if (ch && challengeKeyOf(ch)) qs.push("challengeKey=" + encodeURIComponent(challengeKeyOf(ch)));
+        var url = API_BASE + "/export?" + qs.join("&");
+        var a = document.createElement("a");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noreferrer";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        notify("正在导出证据 (" + (format === "json" ? "JSON" : "Markdown") + ")…", false);
+      }
+
+      function handleExportSave(format, ch) {
+        apiPost("export-save", {
+          format: format || "md",
+          sessionId: effectiveSessionId,
+          runId: (ch && ch.run_id) || (binding && binding.runId) || "",
+          challengeKey: (ch && challengeKeyOf(ch)) || (binding && binding.challengeKey) || "",
+        }).then(function (res) {
+          if (res && res.ok) {
+            notify("已保存证据到：" + res.path + " (" + res.eventCount + " 条)", false);
+          } else {
+            notify((res && res.error) || "保存证据失败", true);
+          }
+        });
+      }
+
+      function handleSendDirective(ch, actionOverride, msgOverride, targetOverride) {
+        var runId = String((ch && ch.run_id) || "");
+        if (!runId) return notify("缺少 run_id", true);
+        var act = actionOverride || dirAction;
+        var msg = msgOverride !== undefined ? msgOverride : dirMsg.trim();
+        var target = targetOverride !== undefined ? targetOverride : dirTarget;
+        if (!msg && act !== "stop") return notify("请输入指令内容", true);
+        setDirBusy(true);
+        var payload = { runId: runId, action: act, message: msg };
+        if (target) payload.target_worker_id = target;
+        apiPost("directive", payload).then(function (res) {
+          setDirBusy(false);
+          if (res && res.ok) {
+            setDirMsg("");
+            notify(act === "stop" ? "已向终端下达停机指令" : "指令已发送至终端", false);
+            loadDetail(ch);
+          } else {
+            notify((res && res.error) || "指令下发失败", true);
+          }
+        });
+      }
+
+      var status = state ? state.status : "unconfigured";
+      var meta = statusMeta(status);
+      var cfg = (state && state.config) || {};
+      var me = (state && state.me) || null;
+      var meToken = me ? (me.token || me) : null;
+      var rt = (state && state.realtime) || { active: false, connected: false, channel: "idle" };
+      var notifications = (state && Array.isArray(state.notifications) ? state.notifications : []);
+      var challenges = (state && Array.isArray(state.challenges) ? state.challenges : []);
+      var filtered = statusFilter === "all"
+        ? challenges
+        : challenges.filter(function (c) { return c && c.status === statusFilter; });
+      var isAdmin = Boolean(meToken && (meToken.role === "admin" || (Array.isArray(meToken.perms) && meToken.perms.indexOf("admin") >= 0)));
+      var consoleUrl = cfg.url ? cfg.url + "/hive" : "";
+
+      function renderBoard() {
+        if (status === "unconfigured" || status === "disabled") {
+          return h(
+            "div",
+            { className: "mh-empty" },
+            h("p", { style: { margin: "0 0 10px" } },
+              status === "disabled" ? "Muteki Hive 插件已禁用。" : "尚未配置 Hive 服务地址与 Token。"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-primary",
+              onClick: function () { setTab("settings"); },
+            }, "前往连接设置"),
+          );
+        }
+
+        return h(
+          "div",
+          { style: { display: "flex", flexDirection: "column", gap: "10px" } },
+          state && state.error
+            ? h("div", { className: "mh-banner is-err" }, "连接异常：" + state.error)
+            : null,
+          h(
+            "div",
+            { className: "mh-between" },
+            h(
+              "div",
+              { className: "mh-row" },
+              STATUS_FILTERS.map(function (f) {
+                return h("button", {
+                  key: f[0],
+                  type: "button",
+                  className: "mh-pill is-btn" + (statusFilter === f[0] ? " is-active" : ""),
+                  onClick: function () { setStatusFilter(f[0]); },
+                }, f[1]);
+              }),
+            ),
+            h("span", { className: "mh-muted" }, "共 " + filtered.length + " 题 · 8s 自动刷新"),
+          ),
+          filtered.length === 0
+            ? h("div", { className: "mh-empty" }, "当前筛选下暂无题目，可切换到「发布题目」创建新题。")
+            : filtered.map(function (ch) {
+                var ck = challengeKeyOf(ch);
+                var cat = String((ch && ch.category) || "misc").toLowerCase();
+                var st = String((ch && ch.status) || "active");
+                var stCls = st === "solved" ? "is-ok" : st === "pending_flag" ? "is-warn" : st === "active" ? "is-info" : "";
+                var bees = Number((ch && (ch.online_count ?? ch.active_participants ?? ch.participants_count)) || 0);
+                var doneIntents = Number((ch && (ch.done_intents ?? ch.completed_intents)) || 0);
+                var totalIntents = Number((ch && (ch.total_intents ?? ch.intent_count)) || 0);
+                var attCount = Number((ch && (ch.attachment_count ?? (Array.isArray(ch.attachments) ? ch.attachments.length : 0))) || 0);
+                var isExpanded = expandedKey === ck;
+                var detail = detailsMap[ck];
+                var isBusy = detailBusy === ck;
+                var isCurrent = Boolean(binding && binding.challengeKey === ck);
+                var isJoining = joiningKey === ck;
+
+                return h(
+                  "div",
+                  { key: ck, className: "mh-card" + (isCurrent ? " is-current" : "") },
+                  h(
+                    "div",
+                    { className: "mh-between" },
+                    h(
+                      "div",
+                      { className: "mh-row" },
+                      h("span", { style: { fontWeight: 700, fontSize: "13.5px" } }, (ch && ch.name) || ck),
+                      h("span", { className: "mh-pill" }, CATEGORY_LABEL[cat] || cat.toUpperCase()),
+                      h("span", { className: "mh-pill " + stCls }, STATUS_LABEL[st] || st),
+                      isCurrent ? h("span", { className: "mh-pill is-ok" }, "✓ 本会话已加入") : null,
+                    ),
+                    h(
+                      "div",
+                      { className: "mh-row" },
+                      isCurrent
+                        ? h("button", {
+                            type: "button",
+                            className: "mh-btn is-danger is-sm",
+                            disabled: leaving,
+                            onClick: handleLeave,
+                          }, leaving ? "离开中…" : "离开房间")
+                        : h(
+                            React.Fragment,
+                            null,
+                            h("button", {
+                              type: "button",
+                              className: "mh-btn is-primary is-sm",
+                              disabled: Boolean(joiningKey),
+                              onClick: function () { handleJoin(ch, true); },
+                            }, isJoining ? "加入中…" : "让本会话加入"),
+                            h("button", {
+                              type: "button",
+                              className: "mh-btn is-sm",
+                              disabled: Boolean(joiningKey),
+                              title: "仅绑定房间并领取任务，不自动发送启动消息",
+                              onClick: function () { handleJoin(ch, false); },
+                            }, "仅加入"),
+                          ),
+                      h("button", {
+                        type: "button",
+                        className: "mh-btn is-sm",
+                        onClick: function () { toggleExpand(ch); },
+                      }, isExpanded ? "收起详情" : "详情"),
+                    ),
+                  ),
+                  h(
+                    "div",
+                    { className: "mh-row mh-muted" },
+                    h("span", { className: "mh-mono" }, ck),
+                    ch && ch.target ? h("span", { className: "mh-mono" }, "· " + ch.target) : null,
+                    h("span", null, "· 子蜂 " + bees),
+                    totalIntents > 0 ? h("span", null, "· 任务 " + doneIntents + "/" + totalIntents) : null,
+                    attCount > 0 ? h("span", null, "· 附件 " + attCount) : null,
+                  ),
+                  isExpanded
+                    ? renderDetail(ch, detail, isBusy)
+                    : null,
+                );
+              }),
+        );
+      }
+
+      function renderDetail(ch, detail, isBusy) {
+        var summary = detail && detail.summary ? detail.summary : null;
+        var attachments = detail && Array.isArray(detail.attachments) ? detail.attachments : [];
+        var participants = summary && Array.isArray(summary.participants) ? summary.participants : [];
+        var intents = summary && Array.isArray(summary.intents) ? summary.intents : [];
+        var facts = summary && Array.isArray(summary.facts) ? summary.facts : [];
+        var deadEnds = summary && Array.isArray(summary.dead_ends) ? summary.dead_ends : [];
+
+        return h(
+          "div",
+          { className: "mh-detail" },
+          h(
+            "div",
+            { className: "mh-row" },
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              disabled: isBusy,
+              onClick: function () { handleOrchestrate(ch); },
+            }, isBusy ? "处理中…" : "触发自动编排"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              disabled: isBusy,
+              onClick: function () { loadDetail(ch); },
+            }, "刷新详情"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              onClick: function () { handleExportDownload("md", ch); },
+            }, "导出证据 .md"),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              onClick: function () { handleExportDownload("json", ch); },
+            }, "JSON"),
+            isAdmin
+              ? h("button", {
+                  type: "button",
+                  className: "mh-btn is-danger is-sm",
+                  onClick: function () { handleDelete(ch); },
+                }, "删除题目")
+              : null,
+          ),
+          h("div", { className: "mh-card is-soft", style: { padding: "8px 10px", gap: "6px" } },
+            h("p", { className: "mh-detail-sec", style: { margin: 0 } }, "📡 向终端下发实时指令（平台 → 终端）"),
+            h("div", { className: "mh-row" },
+              h("select", {
+                className: "mh-select",
+                style: { width: "auto", minWidth: "110px", padding: "4px 6px", fontSize: "11.5px" },
+                value: dirTarget,
+                onChange: function (e) { setDirTarget(e.target.value); },
+              }, [h("option", { key: "", value: "" }, "全体子蜂")].concat(participants.map(function (p, idx) {
+                var wid = String(p.worker_id || "");
+                var lbl = String(p.agent_label || wid || "bee");
+                return h("option", { key: wid || idx, value: wid }, lbl);
+              }))),
+              h("select", {
+                className: "mh-select",
+                style: { width: "auto", padding: "4px 6px", fontSize: "11.5px" },
+                value: dirAction,
+                onChange: function (e) { setDirAction(e.target.value); },
+              },
+                h("option", { value: "message" }, "发消息"),
+                h("option", { value: "steer" }, "转向"),
+                h("option", { value: "stop" }, "立刻停机")),
+              h("input", {
+                className: "mh-input",
+                style: { flex: 1, minWidth: "120px", padding: "4px 8px", fontSize: "11.5px" },
+                placeholder: "输入指令内容…",
+                value: dirMsg,
+                onChange: function (e) { setDirMsg(e.target.value); },
+              }),
+              h("button", {
+                type: "button",
+                className: "mh-btn is-primary is-sm",
+                disabled: dirBusy,
+                onClick: function () { handleSendDirective(ch); },
+              }, "发送"),
+              h("button", {
+                type: "button",
+                className: "mh-btn is-danger is-sm",
+                disabled: dirBusy,
+                onClick: function () { handleSendDirective(ch, "stop", "平台通知：请立即停止当前解题任务", ""); },
+              }, "全队停机"))),
+          isBusy && !detail
+            ? h("div", { className: "mh-muted" }, "正在加载房间黑板详情…")
+            : null,
+          participants.length > 0
+            ? h("div", null,
+                h("p", { className: "mh-detail-sec" }, "在线/参与子蜂（" + participants.length + "）"),
+                participants.map(function (p, i) {
+                  return h("div", { key: i, className: "mh-list-item" },
+                    h("strong", null, p.agent_label || p.worker_id || "bee"),
+                    " · ",
+                    h("span", { className: "mh-muted" }, (p.engine || "ext") + " / " + (p.status || "online")),
+                    p.progress ? h("div", { className: "mh-muted", style: { marginTop: "2px" } }, String(p.progress).slice(0, 120)) : null,
+                  );
+                }))
+            : null,
+          intents.length > 0
+            ? h("div", null,
+                h("p", { className: "mh-detail-sec" }, "任务 DAG（" + intents.length + "）"),
+                intents.slice(0, 12).map(function (it, i) {
+                  return h("div", { key: i, className: "mh-list-item" },
+                    h("span", { className: "mh-mono" }, (it.intent_id || it.id || "?") + " "),
+                    h("span", { className: "mh-pill" }, it.status || "open"),
+                    " ",
+                    it.direction || it.goal || "",
+                    it.owner ? h("span", { className: "mh-muted" }, " · " + it.owner) : null,
+                  );
+                }))
+            : null,
+          facts.length > 0
+            ? h("div", null,
+                h("p", { className: "mh-detail-sec" }, "已验证事实（" + facts.length + "）"),
+                facts.slice(-8).map(function (f, i) {
+                  return h("div", { key: i, className: "mh-list-item" },
+                    h("strong", null, f.title || f.fact_id || "fact"),
+                    f.content ? h("div", { className: "mh-muted" }, String(f.content).slice(0, 180)) : null,
+                  );
+                }))
+            : null,
+          deadEnds.length > 0
+            ? h("div", null,
+                h("p", { className: "mh-detail-sec" }, "已排除死路（" + deadEnds.length + "）"),
+                deadEnds.slice(-6).map(function (d, i) {
+                  return h("div", { key: i, className: "mh-list-item" }, String(d.reason || d.tested || JSON.stringify(d)).slice(0, 160));
+                }))
+            : null,
+          attachments.length > 0
+            ? h("div", null,
+                h("p", { className: "mh-detail-sec" }, "二进制附件（" + attachments.length + "）"),
+                attachments.map(function (a, i) {
+                  return h("div", { key: i, className: "mh-list-item mh-mono" },
+                    (a.filename || a.name || "attachment") + (a.size ? " (" + a.size + " B)" : ""),
+                  );
+                }))
+            : null,
+          !isBusy && detail && participants.length === 0 && intents.length === 0 && facts.length === 0 && deadEnds.length === 0 && attachments.length === 0
+            ? h("div", { className: "mh-muted" }, "黑板尚无记录，点击「让本会话加入」即可直接开工。")
+            : null,
+        );
+      }
+
+      function renderPublish() {
+        var createdCh = pubResult && (pubResult.challenge || pubResult);
+        return h(
+          "form",
+          { className: "mh-card", onSubmit: handlePublish },
+          h("div", { className: "mh-grid-2" },
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "题目名称 *"),
+              h("input", {
+                className: "mh-input",
+                placeholder: "例如：ez-ssti",
+                value: pubName,
+                onChange: function (e) { setPubName(e.target.value); },
+              })),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "类别"),
+              h("select", {
+                className: "mh-select",
+                value: pubCat,
+                onChange: function (e) { setPubCat(e.target.value); },
+              }, CATEGORIES.map(function (c) {
+                return h("option", { key: c, value: c }, CATEGORY_LABEL[c] || c);
+              }))),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "目标地址（可选）"),
+              h("input", {
+                className: "mh-input mh-mono",
+                placeholder: "http://1.2.3.4:8080 或 host:port",
+                value: pubTarget,
+                onChange: function (e) { setPubTarget(e.target.value); },
+              })),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "Flag 格式"),
+              h("input", {
+                className: "mh-input mh-mono",
+                placeholder: "flag{...}",
+                value: pubFlagFmt,
+                onChange: function (e) { setPubFlagFmt(e.target.value); },
+              })),
+          ),
+          h("div", { className: "mh-field" },
+            h("label", { className: "mh-label" }, "编排模式"),
+            h("select", {
+              className: "mh-select",
+              value: pubOrch,
+              onChange: function (e) { setPubOrch(e.target.value); },
+            }, ORCHESTRATE_MODES.map(function (m) {
+              return h("option", { key: m[0], value: m[0] }, m[1]);
+            }))),
+          h("div", { className: "mh-field" },
+            h("label", { className: "mh-label" }, "题面描述 *"),
+            h("textarea", {
+              className: "mh-textarea",
+              placeholder: "粘贴题面、提示、附件说明等……",
+              value: pubDesc,
+              onChange: function (e) { setPubDesc(e.target.value); },
+            })),
+          h("div", { className: "mh-row" },
+            h("button", { type: "submit", className: "mh-btn is-primary", disabled: pubBusy },
+              pubBusy ? "发布中…" : "发布到 Hive 平台")),
+          createdCh && challengeKeyOf(createdCh)
+            ? h("div", { className: "mh-banner is-ok mh-between" },
+                h("span", null, "已发布：" + (createdCh.name || challengeKeyOf(createdCh))),
+                h("button", {
+                  type: "button",
+                  className: "mh-btn is-primary is-sm",
+                  disabled: Boolean(joiningKey),
+                  onClick: function () { handleJoin(createdCh, true); },
+                }, joiningKey === challengeKeyOf(createdCh) ? "加入中…" : "立即让本会话加入并开工"))
+            : null,
+        );
+      }
+
+      function renderSettings() {
+        return h(
+          "div",
+          { style: { display: "flex", flexDirection: "column", gap: "12px" } },
+          h("div", { className: "mh-card" },
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "Hive 服务地址（无需加 /mcp）"),
+              h("input", {
+                className: "mh-input mh-mono",
+                placeholder: "https://your-hive-host.example.com",
+                value: cfgUrl,
+                onChange: function (e) { setCfgUrl(e.target.value); },
+              })),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "Bearer Token（mh_*）"),
+              h("input", {
+                type: "password",
+                className: "mh-input mh-mono",
+                placeholder: cfg.tokenSet ? "已保存：" + cfg.tokenPreview + "（留空保持不变）" : "粘贴队长签发的 mh_* Token",
+                value: cfgToken,
+                onChange: function (e) { setCfgToken(e.target.value); },
+              })),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "Agent 昵称（可选）"),
+              h("input", {
+                className: "mh-input",
+                placeholder: "例如：txy-dsh",
+                value: cfgLabel,
+                onChange: function (e) { setCfgLabel(e.target.value); },
+              })),
+            h("div", { className: "mh-field" },
+              h("label", { className: "mh-label" }, "擅长方向（用于 Hive 能力匹配调度）"),
+              h("div", { className: "mh-row" },
+                CATEGORIES.map(function (sk) {
+                  var active = cfgSkills.indexOf(sk) >= 0;
+                  return h("button", {
+                    key: sk,
+                    type: "button",
+                    className: "mh-pill is-btn" + (active ? " is-active" : ""),
+                    onClick: function () { toggleSkill(sk); },
+                  }, (active ? "✓ " : "") + (CATEGORY_LABEL[sk] || sk));
+                }))),
+            h("div", { className: "mh-row", style: { gap: "18px", paddingTop: "4px" } },
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgEnabled,
+                  onChange: function (e) { setCfgEnabled(e.target.checked); },
+                }),
+                "启用插件"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgPrompt,
+                  onChange: function (e) { setCfgPrompt(e.target.checked); },
+                }),
+                "自动注入协同提示词"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgAutoStop,
+                  onChange: function (e) { setCfgAutoStop(e.target.checked); },
+                }),
+                "出 Flag / 停机指令自动中断当前任务"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgCandNotify,
+                  onChange: function (e) { setCfgCandNotify(e.target.checked); },
+                }),
+                "队友交候选 Flag 实时提醒")),
+            h("div", { className: "mh-row", style: { paddingTop: "4px" } },
+              h("button", {
+                type: "button",
+                className: "mh-btn is-primary",
+                disabled: saveBusy,
+                onClick: function () { handleSaveConfig(false); },
+              }, saveBusy ? "处理中…" : "保存并测试连接"),
+              h("button", {
+                type: "button",
+                className: "mh-btn",
+                disabled: saveBusy,
+                onClick: handleTestOnly,
+              }, "仅测试当前输入"),
+              cfg.tokenSet
+                ? h("button", {
+                    type: "button",
+                    className: "mh-btn is-danger",
+                    disabled: saveBusy,
+                    onClick: function () {
+                      if (window.confirm("确定清除已保存的 Hive Token？")) handleSaveConfig(true);
+                    },
+                  }, "清除 Token")
+                : null),
+            diag
+              ? h("div", { className: "mh-banner " + (diag.ok ? "is-ok" : (diag.skipped ? "is-warn" : "is-err")) },
+                  diag.ok
+                    ? "✓ 连接正常 · 延迟 " + diag.latencyMs + "ms" +
+                      (diag.me ? (function () { var t = diag.me.token || diag.me; return " · 身份 " + (t.owner || "") + " (" + (t.role || (Array.isArray(t.perms) && t.perms.indexOf("admin") >= 0 ? "admin" : "member")) + ")"; })() : "") +
+                      (diag.mcp ? " · MCP " + diag.mcp.toolCount + " tools" : "")
+                    : diag.skipped
+                      ? "已保存（当前为" + (diag.reason === "disabled" ? "禁用" : "未配置") + "状态，跳过联网检测）"
+                      : "✗ " + (diag.error || "连接失败"))
+              : null,
+            cfg.configPath
+              ? h("div", { className: "mh-muted mh-mono" }, "配置文件：" + cfg.configPath)
+              : null,
+          ),
+          h("div", { className: "mh-card is-soft" },
+            h("p", { className: "mh-detail-sec" }, "使用提示"),
+            h("div", { className: "mh-muted" }, "1. 本插件原生注册 22 个 hive_* 工具，点击「让本会话加入」即可直连房间并自动开工。"),
+            h("div", { className: "mh-muted" }, "2. 每个 DSH 对话标签页拥有独立 Mcp-Session-Id，多开窗口并行解不同题目不串台。"),
+            h("div", { className: "mh-muted" }, "3. Token 仅保存在本机配置文件（权限 0600）。"),
+          ),
+        );
+      }
+
+      return h(
+        "div",
+        { className: "mh-root" },
+        h(
+          "header",
+          { className: "mh-header" },
+          h(
+            "div",
+            { className: "mh-brand" },
+            h("div", { className: "mh-brand-icon" }, h(HoneycombIcon, { size: 18 })),
+            h("div", null,
+              h("h1", { className: "mh-title" }, "Muteki Hive 协同蜂群"),
+              h("p", { className: "mh-sub" },
+                meToken ? ("身份：" + (meToken.owner || meToken.label || "member") + " (" + (meToken.role || (isAdmin ? "admin" : "member")) + ")") : "多机多智能体 CTF 协同平台 v2.1")),
+          ),
+          h(
+            "div",
+            { className: "mh-header-actions" },
+            h("span", { className: "mh-pill " + meta.cls },
+              h("span", { className: "mh-dot " + meta.dot }),
+              meta.text),
+            h("button", {
+              type: "button",
+              className: "mh-btn is-sm",
+              disabled: loading,
+              onClick: function () { refresh(true); },
+            }, loading ? "刷新中…" : "刷新"),
+            consoleUrl
+              ? h("a", {
+                  className: "mh-btn is-sm",
+                  href: consoleUrl,
+                  target: "_blank",
+                  rel: "noreferrer",
+                }, "Web 控制台")
+              : null,
+            onRequestClose
+              ? h("button", {
+                  type: "button",
+                  className: "mh-btn is-sm",
+                  onClick: onRequestClose,
+                }, "关闭")
+              : null,
+          ),
+        ),
+        effectiveSessionId
+          ? h(
+              "div",
+              { className: "mh-session-strip" + (binding ? " is-joined" : "") },
+              h(
+                "div",
+                { className: "mh-row" },
+                h("span", { className: "mh-mono" }, "会话 " + shortSession(effectiveSessionId)),
+                  binding
+                  ? h(
+                      React.Fragment,
+                      null,
+                      h("span", { className: "mh-pill is-ok" }, "已加入：" + (binding.challengeName || binding.challengeKey)),
+                      binding.solved ? h("span", { className: "mh-pill is-warn" }, "已解出") : null,
+                      rt.active
+                        ? h("span", { className: "mh-pill " + (rt.connected ? "is-info" : "is-warn"), title: "通道：" + (rt.channel || "connecting") },
+                            rt.connected ? "双向推送在线" : "推送重连中")
+                        : null,
+                      binding.intent && binding.intent.intentId
+                        ? h("span", { className: "mh-muted mh-mono" }, "任务 " + binding.intent.intentId)
+                        : null,
+                    )
+                  : h("span", { className: "mh-muted" }, "尚未加入任何题目"),
+              ),
+              h("div", { className: "mh-row" },
+                h("button", {
+                  type: "button",
+                  className: "mh-btn is-sm",
+                  title: "下载本会话 + 黑板证据 Markdown（比赛提交）",
+                  onClick: function () { handleExportDownload("md", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
+                }, "导出 .md"),
+                h("button", {
+                  type: "button",
+                  className: "mh-btn is-sm",
+                  title: "保存证据到 ~/.dsh/muteki-hive-exports/",
+                  onClick: function () { handleExportSave("md", binding ? { run_id: binding.runId, challenge_key: binding.challengeKey } : null); },
+                }, "存本地"),
+                binding
+                  ? h("button", {
+                      type: "button",
+                      className: "mh-btn is-danger is-sm",
+                      disabled: leaving,
+                      onClick: handleLeave,
+                    }, leaving ? "离开中…" : "离开房间")
+                  : null),
+            )
+          : null,
+        notifications.length > 0
+          ? h("div", { className: "mh-banner is-warn", style: { margin: "8px 16px 0", flex: "none" } },
+              h("strong", null, "最新平台推送："),
+              notifications[0].title + " — " + notifications[0].message)
+          : null,
+        h(
+          "nav",
+          { className: "mh-nav" },
+          [
+            ["board", "题板协同"],
+            ["publish", "发布题目"],
+            ["settings", "连接设置"],
+          ].map(function (t) {
+            return h("button", {
+              key: t[0],
+              type: "button",
+              className: "mh-tab" + (tab === t[0] ? " is-active" : ""),
+              onClick: function () { setTab(t[0]); },
+            }, t[1]);
+          }),
+        ),
+        h(
+          "div",
+          { className: "mh-body" },
+          tab === "board" ? renderBoard() : null,
+          tab === "publish" ? renderPublish() : null,
+          tab === "settings" ? renderSettings() : null,
+        ),
+        toast
+          ? h("div", { className: "mh-toast" + (toast.err ? " is-err" : "") }, toast.text)
+          : null,
+      );
+    }
+
+    /* ---------------- 对话页顶部按钮 + 滑出抽屉 ---------------- */
+    function HiveHeaderAction(props) {
+      var sessionId = resolveSessionId(props);
+      var inputActions = props && props.inputActions ? props.inputActions : null;
+      var summary = useHiveSummary(sessionId);
+
+      var openPair = useState(false);
+      var open = openPair[0];
+      var setOpen = openPair[1];
+
+      var initTabPair = useState("board");
+      var initTab = initTabPair[0];
+      var setInitTab = initTabPair[1];
+
+      useEffect(function () {
+        function onToggle(ev) {
+          var detail = (ev && ev.detail) || {};
+          if (detail.sessionId && sessionId && detail.sessionId !== sessionId) return;
+          if (detail.tab) setInitTab(detail.tab);
+          setOpen(function (prev) { return !prev; });
+        }
+        function onKey(ev) {
+          if (ev.key === "Escape") setOpen(false);
+        }
+        window.addEventListener(DRAWER_EVENT, onToggle);
+        window.addEventListener("keydown", onKey);
+        return function () {
+          window.removeEventListener(DRAWER_EVENT, onToggle);
+          window.removeEventListener("keydown", onKey);
+        };
+      }, [sessionId]);
+
+      var status = summary ? summary.status : "unconfigured";
+      var binding = summary && summary.binding ? summary.binding : null;
+      var challenges = summary && Array.isArray(summary.challenges) ? summary.challenges : [];
+      var activeCount = challenges.filter(function (c) {
+        return c && (c.status === "active" || c.status === "pending_flag");
+      }).length;
+
+      var chipCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-info"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err";
+      var dotCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-info"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err is-pulse";
+      var chipLabel = binding
+        ? "已加入: " + (binding.challengeName || binding.challengeKey)
+        : status === "connected"
+          ? "Hive · " + activeCount + " 题"
+          : status === "unconfigured"
+            ? "Hive 未配置"
+            : status === "disabled"
+              ? "Hive 已禁用"
+              : "Hive 离线";
+
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "button",
+          {
+            type: "button",
+            className: "mh-chip " + chipCls,
+            title: "打开本会话的 Muteki Hive 协同面板",
+            onClick: function () { setOpen(true); },
+          },
+          h("span", { className: "mh-dot " + dotCls }),
+          h(HoneycombIcon, { size: 13 }),
+          h("span", null, chipLabel),
+        ),
+        open
+          ? renderPortal(
+              h(
+                "div",
+                {
+                  className: "mh-backdrop",
+                  onClick: function (ev) {
+                    if (ev.target === ev.currentTarget) setOpen(false);
+                  },
+                },
+                h(
+                  "div",
+                  { className: "mh-drawer" },
+                  h(HiveWorkbench, {
+                    sessionId: sessionId,
+                    inputActions: inputActions,
+                    inDrawer: true,
+                    initialTab: initTab,
+                    onClose: function () { setOpen(false); },
+                  }),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
+    /* ---------------- 输入框底部可点击状态胶囊 ---------------- */
+    function HiveDockBadge(props) {
+      var sessionId = resolveSessionId(props);
+      var state = useHiveSummary(sessionId);
+
+      var status = state ? state.status : "unconfigured";
+      var binding = state && state.binding ? state.binding : null;
+      var challenges = state && Array.isArray(state.challenges) ? state.challenges : [];
+      var activeCount = challenges.filter(function (c) {
+        return c && (c.status === "active" || c.status === "pending_flag");
+      }).length;
+      var chipCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-ok"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err";
+      var dotCls = binding
+        ? "is-ok"
+        : status === "connected"
+          ? "is-ok"
+          : status === "unconfigured"
+            ? "is-warn"
+            : status === "disabled"
+              ? ""
+              : "is-err is-pulse";
+      var label = binding
+        ? "本会话已加入「" + (binding.challengeName || binding.challengeKey) + "」· 管理"
+        : status === "connected"
+          ? "Hive 在线 · " + activeCount + " 题活跃 · 点击打开题板"
+          : status === "unconfigured"
+            ? "Hive 未配置 · 点击设置"
+            : status === "disabled"
+              ? "Hive 已禁用 · 点击开启"
+              : "Hive 离线 · 点击查看";
+
+      return h(
+        "div",
+        { className: "mh-dock-wrap" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "mh-dock " + chipCls,
+            title: "点击展开 Muteki Hive 协同面板",
+            onClick: function () {
+              emitToggleDrawer(sessionId, status === "unconfigured" ? "settings" : "board");
+            },
+          },
+          h("span", { className: "mh-dot " + dotCls }),
+          h("span", null, label),
+        ),
+      );
+    }
+
+    function apply(ctx) {
+      if (typeof ctx.effect === "function") {
+        ctx.effect(function () { return installStyles(); }, "dsh-muteki-hive: styles");
+      } else {
+        installStyles();
+      }
+
+      // 1. 对话页顶部按钮 + 滑出抽屉（直接绑定当前会话）
+      try {
+        ctx.slots.inject("conversation.session.header.actions", function () {
+          return ctx.slots.register({
+            name: "conversation.session.header.actions",
+            id: "muteki-hive-header",
+            order: 20,
+            inject: function (sid) { return { sessionId: sid }; },
+          }, HiveHeaderAction);
+        });
+      } catch (e) {}
+
+      // 2. 输入框底部可点击胶囊
+      try {
+        ctx.slots.inject("conversation.input.dock", function () {
+          return ctx.slots.register({
+            name: "conversation.input.dock",
+            id: "muteki-hive-dock",
+            order: 35,
+            inject: function (sid) { return { sessionId: sid }; },
+          }, HiveDockBadge);
+        });
+      } catch (e) {}
+
+      // 3. 会话内完整标签页工作台
+      try {
+        ctx.slots.inject("conversation.view", function () {
+          return ctx.slots.register({
+            name: "conversation.view",
+            id: "muteki-hive",
+            order: 45,
+            label: function () { return TAB_LABEL; },
+          }, function (props) { return h(HiveWorkbench, props); });
+        });
+      } catch (e) {}
+
+      // 4. 侧栏蜂巢图标全局工作台
+      try {
+        ctx.slots.inject("sidebar.panellist", function () {
+          return ctx.slots.register({
+            name: "sidebar.panellist",
+            id: PANEL_ID,
+            order: 58,
+            label: function () { return TAB_LABEL; },
+          }, function () { return h(HoneycombIcon, { size: 16 }); });
+        });
+      } catch (e) {}
+
+      try {
+        ctx.slots.inject("main", function () {
+          return ctx.slots.register({ name: "main", key: PANEL_ID }, function (props) {
+            return h(HiveWorkbench, props);
+          });
+        });
+      } catch (e) {}
+    }
+
+    exports.name = PLUGIN_ID;
+    exports.inject = ["slots"];
+    exports.apply = apply;
+    return module.exports;
+  },
+});
