@@ -87,7 +87,7 @@ export async function pullChallengeAttachments({ client, challengeKey, targetDir
   const usedNames = new Set();
 
   for (const att of challengeAttachments) {
-    const attId = String(att.id || att.attachment_id || "").trim();
+    const attId = String(att.att_id || att.id || att.attachment_id || "").trim();
     if (!attId) continue;
     const rawName = String(att.filename || att.name || `${attId}.bin`);
     let name = safeFilename(rawName, `${attId}.bin`);

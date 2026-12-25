@@ -1149,6 +1149,13 @@ pub fn update_challenge(
     }))
 }
 
+pub fn is_reasoning_log_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    (lower.starts_with("transcript-") && (lower.ends_with(".md") || lower.ends_with(".txt")))
+        || (lower.starts_with("reasoning-log-")
+            && (lower.ends_with(".jsonl") || lower.ends_with(".json")))
+}
+
 fn attachments_of_run(state: &AppState, run_id: &str) -> Vec<Value> {
     let mut rows: Vec<Value> = state
         .store
@@ -1166,8 +1173,12 @@ fn attachments_of_run(state: &AppState, run_id: &str) -> Vec<Value> {
     });
     rows.into_iter()
         .map(|mut a| {
+            let aid = a["att_id"].clone();
             if let Some(obj) = a.as_object_mut() {
                 obj.remove("path");
+                if !obj.contains_key("id") {
+                    obj.insert("id".to_owned(), aid);
+                }
             }
             a
         })
@@ -1208,7 +1219,21 @@ fn challenge_row(state: &AppState, doc: &Value, now: f64) -> Value {
     let flags = str_vec(run.get("flags"));
     let candidate_flags = str_vec(run.get("candidate_flags"));
     let rejected_flags = str_vec(run.get("rejected_flags"));
-    let attachments = attachments_of_run(state, run_id).len();
+    let all_atts = attachments_of_run(state, run_id);
+    let attachments = all_atts.len();
+    let log_count = all_atts
+        .iter()
+        .filter(|a| is_reasoning_log_filename(a["filename"].as_str().unwrap_or("")))
+        .count();
+    let jsonl_log_count = all_atts
+        .iter()
+        .filter(|a| {
+            let fn_low = a["filename"].as_str().unwrap_or("").to_ascii_lowercase();
+            fn_low.starts_with("reasoning-log-")
+                && (fn_low.ends_with(".jsonl") || fn_low.ends_with(".json"))
+        })
+        .count();
+    let binary_attachments = attachments.saturating_sub(log_count);
     json!({
         "challenge_key": doc["challenge_key"],
         "run_id": run_id,
@@ -1234,6 +1259,9 @@ fn challenge_row(state: &AppState, doc: &Value, now: f64) -> Value {
         "done_intents": intents_done,
         "total_intents": intents_total,
         "attachments": attachments,
+        "binary_attachments": binary_attachments,
+        "log_count": log_count,
+        "jsonl_log_count": jsonl_log_count,
         "updated_at": run["updated"].as_f64().unwrap_or(doc["created_at"].as_f64().unwrap_or(0.0)),
     })
 }
@@ -3446,8 +3474,25 @@ pub fn save_attachment(
     std::fs::write(&disk_path, bytes).map_err(|e| HiveError::internal(e.to_string()))?;
     let _ = crate::private_files::ensure_file_mode(&disk_path, 0o600);
 
+    let is_log = is_reasoning_log_filename(&safe_name);
+    let previous_logs: Vec<Value> = if is_log {
+        state
+            .store
+            .list(COLL_ATTACHMENTS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| {
+                a["run_id"].as_str() == Some(run_id.as_str())
+                    && a["filename"].as_str() == Some(safe_name.as_str())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let download_path = format!("/api/hive/v1/challenges/{challenge_key}/attachments/{att_id}");
     let meta = json!({
+        "id": att_id,
         "att_id": att_id,
         "challenge_key": challenge_key,
         "run_id": run_id,
@@ -3459,11 +3504,27 @@ pub fn save_attachment(
         "created_at": now_secs(),
         "download_path": download_path,
         "path": disk_path.display().to_string(),
+        "is_log": is_log,
     });
     state
         .store
         .put(COLL_ATTACHMENTS, &att_id, &meta)
         .map_err(|e| HiveError::internal(e.to_string()))?;
+
+    // Remove older snapshots of the same synced log only after the new snapshot is safely persisted.
+    let mut replaced = false;
+    for prev in previous_logs {
+        if let Some(old_id) = prev["att_id"].as_str()
+            && old_id != att_id
+        {
+            let _ = state.store.delete(COLL_ATTACHMENTS, old_id);
+            if let Some(old_path) = prev["path"].as_str() {
+                let _ = std::fs::remove_file(old_path);
+            }
+            replaced = true;
+        }
+    }
+
     state.hive.publish(
         &run_id,
         "attachment_added",
@@ -3473,13 +3534,15 @@ pub fn save_attachment(
             "size": bytes.len(),
             "sha256": sha256,
             "uploaded_by": auth.owner,
+            "is_log": is_log,
+            "replaced": replaced,
         }),
     );
     let mut public = meta;
     if let Some(obj) = public.as_object_mut() {
         obj.remove("path");
     }
-    Ok(json!({"ok": true, "attachment": public}))
+    Ok(json!({"ok": true, "replaced": replaced, "attachment": public}))
 }
 
 pub fn list_attachments(
@@ -4213,4 +4276,574 @@ pub fn delete_autopilot_node(
         .delete(COLL_AUTOPILOT_NODES, node_id)
         .map_err(|e| HiveError::internal(e.to_string()))?;
     Ok(json!({ "ok": true, "deleted": true, "node_id": node_id }))
+}
+
+// ---------------------------------------------------------------------------
+// One-click server-side reasoning log & competition evidence ZIP export
+// ---------------------------------------------------------------------------
+
+fn safe_export_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') || c as u32 >= 0x4E00 {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        "challenge".to_owned()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn fmt_ts_utc(ts: f64) -> String {
+    if !ts.is_finite() || ts <= 0.0 {
+        return "-".to_owned();
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+pub fn build_challenge_export_files(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    challenge_key: &str,
+) -> Result<(String, String, String, String, Vec<(String, Vec<u8>)>), HiveError> {
+    auth.require("read")?;
+    let challenge = get_challenge(state, challenge_key)?;
+    let run_id = challenge["run_id"].as_str().unwrap_or("").to_owned();
+    let sum = run_summary(state, auth, &run_id)?;
+
+    let mut raw_records: Vec<Value> = state
+        .store
+        .list(COLL_ATTACHMENTS)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| {
+            a["run_id"].as_str() == Some(run_id.as_str())
+                && is_reasoning_log_filename(a["filename"].as_str().unwrap_or(""))
+        })
+        .collect();
+    raw_records.sort_by(|a, b| {
+        a["created_at"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&b["created_at"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut jsonl_logs: Vec<(String, String, String)> = Vec::new();
+    let mut md_logs: Vec<(String, String, String)> = Vec::new();
+    let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut synced_meta: Vec<Value> = Vec::new();
+
+    for rec in raw_records {
+        let filename = rec["filename"].as_str().unwrap_or("log.txt").to_owned();
+        let att_id = rec["att_id"].as_str().unwrap_or("").to_owned();
+        let path_str = rec["path"].as_str().unwrap_or("");
+        let Ok(bytes) = std::fs::read(path_str) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        synced_meta.push(json!({
+            "att_id": att_id,
+            "filename": filename,
+            "size": bytes.len(),
+            "sha256": sha256_hex_bytes(&bytes),
+            "uploaded_by": rec["uploaded_by"],
+            "created_at": rec["created_at"],
+        }));
+        let low = filename.to_ascii_lowercase();
+        if low.ends_with(".jsonl") || low.ends_with(".json") {
+            jsonl_logs.push((att_id, filename.clone(), text));
+        } else {
+            md_logs.push((att_id, filename.clone(), text));
+        }
+        raw_files.push((filename, bytes));
+    }
+
+    let c = &sum["challenge"];
+    let r = &sum["run"];
+    let exported_at = chrono::Utc::now().to_rfc3339();
+    let confirmed_flags: Vec<String> = r["confirmed_flags"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .or_else(|| r["flags"].as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Merged lossless JSONL with trailing SHA256 integrity line
+    let mut jlines: Vec<String> = Vec::new();
+    jlines.push(
+        json!({
+            "type": "hive/merged-export-manifest",
+            "schema": "muteki-hive-merged-reasoning-log-v2",
+            "exported_at": exported_at,
+            "challenge": {
+                "name": c["name"],
+                "challenge_key": c["challenge_key"],
+                "run_id": run_id,
+                "category": c["category"],
+                "target": c["target"],
+                "status": r["status"],
+                "solved": r["solved"],
+                "confirmed_flags": confirmed_flags,
+            },
+            "jsonl_sources": jsonl_logs.iter().map(|(_, f, _)| f).collect::<Vec<_>>(),
+            "markdown_sources": md_logs.iter().map(|(_, f, _)| f).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    );
+    let mut event_lines: usize = 0;
+    for (att_id, filename, text) in &jsonl_logs {
+        jlines.push(
+            json!({
+                "type": "hive/source-begin",
+                "att_id": att_id,
+                "filename": filename,
+            })
+            .to_string(),
+        );
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if serde_json::from_str::<Value>(trimmed).is_ok() {
+                jlines.push(trimmed.to_owned());
+            } else {
+                jlines.push(
+                    json!({
+                        "type": "hive/raw-text-line",
+                        "filename": filename,
+                        "text": line,
+                    })
+                    .to_string(),
+                );
+            }
+            event_lines += 1;
+        }
+        jlines.push(
+            json!({
+                "type": "hive/source-end",
+                "att_id": att_id,
+                "filename": filename,
+            })
+            .to_string(),
+        );
+    }
+    for (att_id, filename, text) in &md_logs {
+        jlines.push(
+            json!({
+                "type": "hive/transcript-markdown",
+                "att_id": att_id,
+                "filename": filename,
+                "content": text,
+            })
+            .to_string(),
+        );
+    }
+    jlines.push(
+        json!({
+            "type": "hive/blackboard-snapshot",
+            "challenge_key": c["challenge_key"],
+            "run_id": run_id,
+            "participants": sum["participants"],
+            "facts": sum["facts"],
+            "dead_ends": sum["dead_ends"],
+            "intents": sum["intents"],
+            "directives": sum["directives"],
+        })
+        .to_string(),
+    );
+    let jsonl_body = format!("{}\n", jlines.join("\n"));
+    let jsonl_sha = sha256_hex_bytes(jsonl_body.as_bytes());
+    let merged_jsonl = format!(
+        "{jsonl_body}{}\n",
+        json!({
+            "type": "hive/integrity",
+            "algorithm": "sha256",
+            "event_lines": event_lines,
+            "sha256": jsonl_sha,
+        })
+    );
+
+    // 2. Merged readable Markdown report
+    let ch_name = c["name"].as_str().unwrap_or(challenge_key);
+    let mut md: Vec<String> = vec![
+        format!("# CTF 完整模型推理与对话归档：{ch_name}"),
+        String::new(),
+        "## 元数据".to_owned(),
+        String::new(),
+        "| 字段 | 值 |".to_owned(),
+        "| --- | --- |".to_owned(),
+        format!("| 题目名称 | {ch_name} |"),
+        format!("| challenge_key | `{challenge_key}` |"),
+        format!("| run_id | `{run_id}` |"),
+        format!(
+            "| 类别 / 状态 | {} / {} |",
+            c["category"].as_str().unwrap_or("-"),
+            r["status"].as_str().unwrap_or("-")
+        ),
+        format!("| 靶机地址 | `{}` |", c["target"].as_str().unwrap_or("-")),
+        format!(
+            "| 已确认 Flag | {} |",
+            if confirmed_flags.is_empty() {
+                "（暂无）".to_owned()
+            } else {
+                confirmed_flags
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
+        format!("| 开题时间 | {} |", fmt_ts_utc(c["created_at"].as_f64().unwrap_or(0.0))),
+        format!("| 解出时间 | {} |", fmt_ts_utc(c["solved_at"].as_f64().unwrap_or(0.0))),
+        format!("| 导出时间 | {exported_at} |"),
+        format!(
+            "| 已同步日志 | 原始 JSONL {} 份 · Markdown 对话 {} 份 |",
+            jsonl_logs.len(),
+            md_logs.len()
+        ),
+        String::new(),
+    ];
+
+    if let Some(parts) = sum["participants"].as_array()
+        && !parts.is_empty()
+    {
+        md.push("## 协同终端与交接".to_owned());
+        md.push(String::new());
+        for p in parts {
+            md.push(format!(
+                "- **{}** (`{}`, {}, 状态: {})",
+                p["agent_label"].as_str().or_else(|| p["worker_id"].as_str()).unwrap_or("bee"),
+                p["engine"].as_str().unwrap_or("ext"),
+                p["node"].as_str().unwrap_or("-"),
+                p["status"].as_str().unwrap_or("-")
+            ));
+            if let Some(prog) = p["progress"]["summary"].as_str().filter(|s| !s.is_empty()) {
+                md.push(format!("  - 进度: {prog}"));
+            }
+            if let Some(ho) = p["handoff"].as_str().filter(|s| !s.is_empty()) {
+                md.push(format!("  - 交接: {ho}"));
+            }
+        }
+        md.push(String::new());
+    }
+
+    if let Some(facts) = sum["facts"].as_array()
+        && !facts.is_empty()
+    {
+        md.push("## 共享黑板事实链".to_owned());
+        md.push(String::new());
+        for f in facts {
+            md.push(format!(
+                "### {}: {}",
+                f["id"].as_str().unwrap_or("fact"),
+                f["title"].as_str().unwrap_or("")
+            ));
+            if let Some(body) = f["content"].as_str().filter(|s| !s.is_empty()) {
+                md.push(String::new());
+                md.push(body.to_owned());
+            }
+            md.push(String::new());
+        }
+    }
+
+    if let Some(deads) = sum["dead_ends"].as_array()
+        && !deads.is_empty()
+    {
+        md.push("## 已排除死路".to_owned());
+        md.push(String::new());
+        for d in deads {
+            md.push(format!(
+                "- {}",
+                d["reason"].as_str().unwrap_or("-")
+            ));
+        }
+        md.push(String::new());
+    }
+
+    if let Some(intents) = sum["intents"].as_array()
+        && !intents.is_empty()
+    {
+        md.push("## 任务编排 DAG".to_owned());
+        md.push(String::new());
+        for it in intents {
+            md.push(format!(
+                "- `{}` [{}] {}",
+                it["intent_id"].as_str().unwrap_or("?"),
+                it["status"].as_str().unwrap_or("open"),
+                it["goal"].as_str().unwrap_or("")
+            ));
+        }
+        md.push(String::new());
+    }
+
+    if let Some(dirs) = sum["directives"].as_array()
+        && !dirs.is_empty()
+    {
+        md.push("## 平台双向指令记录".to_owned());
+        md.push(String::new());
+        for d in dirs {
+            md.push(format!(
+                "- [{}] {} → {}: {}",
+                d["action"].as_str().unwrap_or("message"),
+                d["from"].as_str().unwrap_or("captain"),
+                d["target_label"].as_str().or_else(|| d["target_worker_id"].as_str()).unwrap_or("全体"),
+                d["message"].as_str().unwrap_or("")
+            ));
+        }
+        md.push(String::new());
+    }
+
+    if !jsonl_logs.is_empty() {
+        md.push("## 原始模型推理日志文件索引".to_owned());
+        md.push(String::new());
+        for (_, fname, text) in &jsonl_logs {
+            md.push(format!("- `raw/{fname}` ({} bytes)", text.len()));
+        }
+        md.push(String::new());
+    }
+
+    md.push("## 各终端完整对话与推理报告".to_owned());
+    md.push(String::new());
+    if md_logs.is_empty() {
+        md.push("（暂未收到终端上传的 Markdown 对话报告；请在 DSH 插件同步或等解出 Flag 自动同步。）".to_owned());
+        md.push(String::new());
+    } else {
+        for (_, fname, text) in &md_logs {
+            md.push(format!("### 📄 {fname}"));
+            md.push(String::new());
+            md.push(text.trim().to_owned());
+            md.push(String::new());
+        }
+    }
+    let merged_md = format!("{}\n", md.join("\n").trim_end());
+
+    // 3. Structured archive JSON
+    let archive_json = serde_json::to_string_pretty(&json!({
+        "schema": "muteki-hive-archive-v2",
+        "exported_at": exported_at,
+        "challenge": c,
+        "run": r,
+        "participants": sum["participants"],
+        "facts": sum["facts"],
+        "dead_ends": sum["dead_ends"],
+        "intents": sum["intents"],
+        "directives": sum["directives"],
+        "synced_logs": synced_meta,
+        "terminal_transcripts": md_logs
+            .iter()
+            .map(|(aid, fname, content)| json!({"att_id": aid, "filename": fname, "content": content}))
+            .collect::<Vec<_>>(),
+    }))
+    .map_err(|e| HiveError::internal(format!("serialize archive json: {e}")))?
+        + "\n";
+
+    let slug = safe_export_slug(ch_name);
+    Ok((slug, merged_jsonl, merged_md, archive_json, raw_files))
+}
+
+fn write_zip_entry(
+    zw: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>,
+    name: &str,
+    bytes: &[u8],
+    sums: &mut Vec<String>,
+) -> Result<(), HiveError> {
+    use std::io::Write;
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file(name, opts)
+        .map_err(|e| HiveError::internal(format!("zip start {name}: {e}")))?;
+    zw.write_all(bytes)
+        .map_err(|e| HiveError::internal(format!("zip write {name}: {e}")))?;
+    sums.push(format!("{}  {name}", sha256_hex_bytes(bytes)));
+    Ok(())
+}
+
+pub fn export_challenge(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    challenge_key: &str,
+    format: &str,
+) -> Result<(String, String, Vec<u8>), HiveError> {
+    let (slug, merged_jsonl, merged_md, archive_json, raw_files) =
+        build_challenge_export_files(state, auth, challenge_key)?;
+    match format.trim().to_ascii_lowercase().as_str() {
+        "jsonl" => Ok((
+            format!("{slug}-reasoning.jsonl"),
+            "application/x-ndjson; charset=utf-8".to_owned(),
+            merged_jsonl.into_bytes(),
+        )),
+        "md" | "markdown" => Ok((
+            format!("{slug}-evidence.md"),
+            "text/markdown; charset=utf-8".to_owned(),
+            merged_md.into_bytes(),
+        )),
+        "json" => Ok((
+            format!("{slug}-archive.json"),
+            "application/json; charset=utf-8".to_owned(),
+            archive_json.into_bytes(),
+        )),
+        _ => {
+            use std::io::Write;
+            let cursor = std::io::Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(cursor);
+            let mut sums = Vec::new();
+            write_zip_entry(&mut zw, "00-merged-reasoning.jsonl", merged_jsonl.as_bytes(), &mut sums)?;
+            write_zip_entry(&mut zw, "01-merged-conversation.md", merged_md.as_bytes(), &mut sums)?;
+            write_zip_entry(&mut zw, "02-archive.json", archive_json.as_bytes(), &mut sums)?;
+            for (fname, bytes) in &raw_files {
+                let entry_name = format!("raw/{}", sanitize_filename(fname));
+                write_zip_entry(&mut zw, &entry_name, bytes, &mut sums)?;
+            }
+            let sum_text = format!("{}\n", sums.join("\n"));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("SHA256SUMS.txt", opts)
+                .map_err(|e| HiveError::internal(format!("zip SHA256SUMS: {e}")))?;
+            zw.write_all(sum_text.as_bytes())
+                .map_err(|e| HiveError::internal(format!("zip write SHA256SUMS: {e}")))?;
+            let finished = zw
+                .finish()
+                .map_err(|e| HiveError::internal(format!("zip finish: {e}")))?;
+            Ok((
+                format!("{slug}-evidence-bundle.zip"),
+                "application/zip".to_owned(),
+                finished.into_inner(),
+            ))
+        }
+    }
+}
+
+pub fn export_batch_zip(
+    state: &Arc<AppState>,
+    auth: &HiveAuth,
+    status_filter: &str,
+) -> Result<(String, Vec<u8>), HiveError> {
+    auth.require("read")?;
+    let filter = match status_filter.trim().to_ascii_lowercase().as_str() {
+        "all" => "all",
+        "active" => "active",
+        _ => "solved",
+    };
+    let listed = list_challenges(state, auth, &json!({"status": filter}))?;
+    let rows = listed["challenges"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zw = zip::ZipWriter::new(cursor);
+    let mut sums = Vec::new();
+    let mut index_lines = vec![
+        format!("# Muteki Hive 比赛推理日志总包（筛选：{filter}）"),
+        String::new(),
+        format!("- 导出时间：{}", chrono::Utc::now().to_rfc3339()),
+        format!("- 题目数量：{}", rows.len()),
+        String::new(),
+        "| 题目 | 类别 | 状态 | 已确认 Flag | 同步日志数 | 目录 |".to_owned(),
+        "| --- | --- | --- | --- | --- | --- |".to_owned(),
+    ];
+
+    let mut used_dirs: HashSet<String> = HashSet::new();
+    for row in &rows {
+        let ck = row["challenge_key"].as_str().unwrap_or("");
+        if ck.is_empty() {
+            continue;
+        }
+        let Ok((slug, merged_jsonl, merged_md, archive_json, raw_files)) =
+            build_challenge_export_files(state, auth, ck)
+        else {
+            continue;
+        };
+        let mut dir_name = slug.clone();
+        if !used_dirs.insert(dir_name.clone()) {
+            dir_name = format!("{slug}-{}", short_hash(ck, 6));
+            used_dirs.insert(dir_name.clone());
+        }
+        write_zip_entry(
+            &mut zw,
+            &format!("{dir_name}/00-merged-reasoning.jsonl"),
+            merged_jsonl.as_bytes(),
+            &mut sums,
+        )?;
+        write_zip_entry(
+            &mut zw,
+            &format!("{dir_name}/01-merged-conversation.md"),
+            merged_md.as_bytes(),
+            &mut sums,
+        )?;
+        write_zip_entry(
+            &mut zw,
+            &format!("{dir_name}/02-archive.json"),
+            archive_json.as_bytes(),
+            &mut sums,
+        )?;
+        for (fname, bytes) in &raw_files {
+            write_zip_entry(
+                &mut zw,
+                &format!("{dir_name}/raw/{}", sanitize_filename(fname)),
+                bytes,
+                &mut sums,
+            )?;
+        }
+        let flags_txt = row["flags"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        index_lines.push(format!(
+            "| {} | {} | {} | {} | {} | `{dir_name}/` |",
+            row["name"].as_str().unwrap_or(ck),
+            row["category"].as_str().unwrap_or("-"),
+            row["status"].as_str().unwrap_or("-"),
+            flags_txt,
+            raw_files.len(),
+        ));
+    }
+
+    let index_text = format!("{}\n", index_lines.join("\n"));
+    write_zip_entry(&mut zw, "INDEX.md", index_text.as_bytes(), &mut sums)?;
+
+    use std::io::Write;
+    let sum_text = format!("{}\n", sums.join("\n"));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file("SHA256SUMS.txt", opts)
+        .map_err(|e| HiveError::internal(format!("zip SHA256SUMS: {e}")))?;
+    zw.write_all(sum_text.as_bytes())
+        .map_err(|e| HiveError::internal(format!("zip write SHA256SUMS: {e}")))?;
+    let finished = zw
+        .finish()
+        .map_err(|e| HiveError::internal(format!("zip finish: {e}")))?;
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    Ok((
+        format!("muteki-hive-{filter}-logs-{stamp}.zip"),
+        finished.into_inner(),
+    ))
 }

@@ -389,6 +389,11 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/hive/v1/challenges/{key}/attachments/{att_id}",
             get(gateway::download_attachment),
         )
+        .route(
+            "/api/hive/v1/challenges/{key}/export",
+            get(gateway::export_challenge),
+        )
+        .route("/api/hive/v1/export/batch", get(gateway::export_batch))
         .route("/api/hive/v1/runs/{run}/summary", get(gateway::run_summary))
         .route("/api/hive/v1/runs/{run}/context", get(gateway::run_context))
         .route("/api/hive/v1/runs/{run}/events", get(gateway::run_events))

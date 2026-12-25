@@ -750,3 +750,107 @@ fn autopilot_heartbeat_queue_ranking_and_remote_control() {
     let del = ops::delete_autopilot_node(&state, &alice, "dsh-alice-pc").unwrap();
     assert_eq!(del["deleted"], true);
 }
+
+#[test]
+fn log_upsert_and_one_click_zip_and_batch_export() {
+    let (_dir, state) = test_state();
+    let (admin, _) = issue_auth(&state, "captain", &["admin"]);
+    let (member, _) = issue_auth(&state, "txy", &["publish", "join", "submit", "read"]);
+    let pub_res = publish(&state, &admin, "manual:export-zip-test");
+    let run_id = pub_res["run_id"].as_str().unwrap().to_owned();
+
+    // Upload the same reasoning JSONL twice -> upsert replaces old snapshot, no duplicate.
+    let v1 = br#"{"type":"session","id":"s1","note":"old"}"#;
+    let r1 = ops::save_attachment(
+        &state,
+        &member,
+        "manual:export-zip-test",
+        "reasoning-log-txy-1234.jsonl",
+        "application/x-ndjson",
+        v1,
+    )
+    .unwrap();
+    assert_eq!(r1["replaced"], false);
+    assert_eq!(r1["attachment"]["id"], r1["attachment"]["att_id"]);
+
+    let v2 = b"{\"type\":\"session\",\"id\":\"s1\",\"note\":\"latest\"}\n{\"type\":\"assistant/message\",\"reasoning\":\"DEEP_COT\"}\n";
+    let r2 = ops::save_attachment(
+        &state,
+        &member,
+        "manual:export-zip-test",
+        "reasoning-log-txy-1234.jsonl",
+        "application/x-ndjson",
+        v2,
+    )
+    .unwrap();
+    assert_eq!(r2["replaced"], true);
+
+    ops::save_attachment(
+        &state,
+        &member,
+        "manual:export-zip-test",
+        "transcript-txy-1234.md",
+        "text/markdown",
+        b"# Full Conversation\nGot the flag via diffpatch!\n",
+    )
+    .unwrap();
+
+    // challenge_row exposes accurate log counts.
+    let list = ops::list_challenges(&state, &admin, &json!({"status": "all"})).unwrap();
+    let row = list["challenges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["challenge_key"] == "manual:export-zip-test")
+        .unwrap();
+    assert_eq!(row["log_count"], 2);
+    assert_eq!(row["jsonl_log_count"], 1);
+    assert_eq!(row["attachments"], 2);
+
+    // Merged JSONL export parses line-by-line and passes trailing SHA256 integrity.
+    let (_, ct, jsonl_bytes) =
+        ops::export_challenge(&state, &admin, "manual:export-zip-test", "jsonl").unwrap();
+    assert!(ct.contains("ndjson"));
+    let jsonl_text = String::from_utf8(jsonl_bytes).unwrap();
+    assert!(jsonl_text.contains("DEEP_COT"));
+    assert!(!jsonl_text.contains("\"note\":\"old\""));
+    let lines: Vec<&str> = jsonl_text.trim().lines().collect();
+    let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(last["type"], "hive/integrity");
+    use sha2::Digest;
+    let body = format!("{}\n", lines[..lines.len() - 1].join("\n"));
+    let expected_sha = format!("{:x}", sha2::Sha256::digest(body.as_bytes()));
+    assert_eq!(last["sha256"], expected_sha);
+
+    // Single-challenge ZIP bundle contains merged files, raw logs, and SHA256SUMS.txt.
+    let (_, zip_ct, zip_bytes) =
+        ops::export_challenge(&state, &admin, "manual:export-zip-test", "zip").unwrap();
+    assert_eq!(zip_ct, "application/zip");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().to_owned())
+        .collect();
+    assert!(names.contains(&"00-merged-reasoning.jsonl".to_owned()));
+    assert!(names.contains(&"01-merged-conversation.md".to_owned()));
+    assert!(names.contains(&"02-archive.json".to_owned()));
+    assert!(names.contains(&"raw/reasoning-log-txy-1234.jsonl".to_owned()));
+    assert!(names.contains(&"raw/transcript-txy-1234.md".to_owned()));
+    assert!(names.contains(&"SHA256SUMS.txt".to_owned()));
+
+    // Mark solved and test batch export ZIP.
+    ops::flag_verdict(
+        &state,
+        &admin,
+        &json!({"flag": "flag{export-zip-ok}", "accepted": true}),
+        Some(&run_id),
+    )
+    .unwrap();
+    let (_, batch_bytes) = ops::export_batch_zip(&state, &admin, "solved").unwrap();
+    let mut batch = zip::ZipArchive::new(std::io::Cursor::new(batch_bytes)).unwrap();
+    let bnames: Vec<String> = (0..batch.len())
+        .map(|i| batch.by_index(i).unwrap().name().to_owned())
+        .collect();
+    assert!(bnames.contains(&"INDEX.md".to_owned()));
+    assert!(bnames.contains(&"SHA256SUMS.txt".to_owned()));
+    assert!(bnames.iter().any(|n| n.ends_with("/00-merged-reasoning.jsonl")));
+}

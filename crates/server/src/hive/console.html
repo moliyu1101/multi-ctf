@@ -166,12 +166,13 @@
 <body>
 <header>
   <div class="brand"><div class="hex">⬡</div>Muteki <span>Hive</span></div>
-  <span class="ver">v2.5</span>
+  <span class="ver">v2.6</span>
   <div class="pill-bar" id="global-stats"></div>
   <span class="spacer"></span>
   <input id="token" class="tok" type="password" placeholder="Hive Token (mh_…)" autocomplete="off">
   <button id="connect" class="primary">连接</button>
   <button id="btn-autopilot" class="hidden">🤖 无人值守集群</button>
+  <button id="btn-export-all" class="hidden">📦 导出全部已解题</button>
   <button id="btn-tokens" class="hidden">🔑 凭据管理</button>
   <button id="btn-planner" class="accent hidden">🧠 LLM 编排</button>
   <button id="btn-publish" class="primary hidden">+ 发布题目</button>
@@ -413,6 +414,7 @@
       state.isAdmin = (state.me.perms || []).includes('admin');
       $('btn-publish').classList.remove('hidden');
       $('btn-autopilot').classList.remove('hidden');
+      $('btn-export-all').classList.remove('hidden');
       $('btn-tokens').classList.toggle('hidden', !state.isAdmin);
       $('btn-planner').classList.toggle('hidden', !state.isAdmin);
       $('btn-delete-ch').classList.toggle('hidden', !state.isAdmin);
@@ -501,7 +503,8 @@
           <span>任务 <b>${done}/${total}</b></span>
           <span>事实 <b>${c.facts}</b></span>
           <span>死路 <b>${c.dead_ends}</b></span>
-          ${c.attachments ? `<span>📎 <b>${c.attachments}</b></span>` : ''}
+          ${(c.log_count || 0) > 0 ? `<span class="badge ${c.jsonl_log_count > 0 ? 'solved' : 'active'}">🧠 日志 ×${c.log_count}</span>` : ''}
+          ${(c.binary_attachments ?? c.attachments) ? `<span>📎 <b>${c.binary_attachments ?? c.attachments}</b></span>` : ''}
           <span class="spacer"></span>
           <span>${esc(ago(c.updated_at || c.created_at))}</span>
         </div>
@@ -1497,6 +1500,16 @@
   $('refresh').onclick = () => state.current ? loadDetail(state.current, false) : loadChallenges();
   $('back').onclick = closeDetail;
   $('btn-autopilot').onclick = showAutopilotModal;
+  $('btn-export-all').onclick = () => {
+    if (!state.token) { toast('请先连接平台', true); return; }
+    const url = `/api/hive/v1/export/batch?status=solved&token=${encodeURIComponent(state.token)}`;
+    const a = document.createElement('a');
+    a.href = url;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    toast('正在打包下载全部已解题完整推理日志 (.zip)…');
+  };
   $('btn-tokens').onclick = showTokensModal;
   $('btn-planner').onclick = showPlannerModal;
   $('btn-publish').onclick = showPublishModal;
@@ -1721,15 +1734,18 @@
       <div class="modal-b">
         <div id="ev-status" class="muted" style="font-size:12.5px;margin-bottom:8px">正在合并黑板证据与已上传日志（原始 JSONL ${jsonlAtts.length} 份 · Markdown 报告 ${trAtts.length} 份）…</div>
         ${logAtts.length ? `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px">${logAtts.map((a) => {
-          const aid = a.id || a.attachment_id || '';
+          const aid = a.att_id || a.id || a.attachment_id || '';
           const fn = a.filename || a.name || 'log';
-          const dl = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}?token=${encodeURIComponent(state.token)}`;
+          const dl = a.download_path
+            ? `${a.download_path}?token=${encodeURIComponent(state.token)}`
+            : `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}?token=${encodeURIComponent(state.token)}`;
           return `<a href="${dl}" download="${esc(fn)}"><button class="sm">${/\.jsonl$/i.test(fn) ? '🧠' : '📄'} ${esc(fn)} (${fmtBytes(a.size)})</button></a>`;
         }).join('')}</div>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-          <button class="sm primary" id="ev-dl-jsonl" disabled>⬇ 下载合并完整推理日志 (.jsonl · 比赛推荐)</button>
-          <button class="sm" id="ev-dl-md" disabled>⬇ 下载合并 Markdown (.md)</button>
-          <button class="sm" id="ev-dl-json" disabled>⬇ 下载 JSON (.json)</button>
+          <a id="ev-dl-zip" href="/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/export?format=zip&token=${encodeURIComponent(state.token)}"><button class="sm primary">📦 一键下载完整比赛包 (.zip · 含全部原始日志+SHA256)</button></a>
+          <button class="sm" id="ev-dl-jsonl" disabled>⬇ 合并推理日志 (.jsonl)</button>
+          <button class="sm" id="ev-dl-md" disabled>⬇ 合并对话报告 (.md)</button>
+          <button class="sm" id="ev-dl-json" disabled>⬇ JSON (.json)</button>
           <button class="sm" id="ev-copy-md" disabled>📋 复制 Markdown</button>
         </div>
         <textarea id="ev-preview" readonly style="width:100%;min-height:280px;font-family:var(--mono);font-size:12px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);resize:vertical"></textarea>
@@ -1739,21 +1755,21 @@
       const transcripts = [];
       const rawJsonlLogs = [];
       for (const a of trAtts) {
-        const aid = a.id || a.attachment_id || '';
+        const aid = a.att_id || a.id || a.attachment_id || '';
         const fname = a.filename || a.name || 'transcript.md';
         if (!aid) continue;
         try {
-          const url = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
+          const url = a.download_path || `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
           const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token } });
           if (res.ok) transcripts.push({ attachment_id: aid, filename: fname, content: await res.text() });
         } catch (e) {}
       }
       for (const a of jsonlAtts) {
-        const aid = a.id || a.attachment_id || '';
+        const aid = a.att_id || a.id || a.attachment_id || '';
         const fname = a.filename || a.name || 'reasoning-log.jsonl';
         if (!aid) continue;
         try {
-          const url = `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
+          const url = a.download_path || `/api/hive/v1/challenges/${encodeURIComponent(c.challenge_key)}/attachments/${encodeURIComponent(aid)}`;
           const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token } });
           if (res.ok) rawJsonlLogs.push({ attachment_id: aid, filename: fname, content: await res.text() });
         } catch (e) {}

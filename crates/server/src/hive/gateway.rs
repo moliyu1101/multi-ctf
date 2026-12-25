@@ -830,3 +830,65 @@ pub async fn download_autopilot_runner(
     );
     Ok(response)
 }
+
+// ---------------------------------------------------------------------------
+// One-click competition log & evidence ZIP export
+// ---------------------------------------------------------------------------
+
+fn attachment_response(filename: &str, content_type: &str, bytes: Vec<u8>) -> Response {
+    let mut response = (StatusCode::OK, bytes).into_response();
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    let ascii_name: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' { c } else { '_' })
+        .collect();
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{ascii_name}\"")) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, cd);
+    }
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub async fn export_challenge(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Query(query): Query<QueryMap>,
+) -> Result<Response, HiveError> {
+    let auth = if let Some(token) = query.get("token").filter(|t| !t.is_empty()) {
+        tokens::authenticate(&state, token)
+            .ok_or_else(|| HiveError::unauthorized("invalid Hive token"))?
+    } else {
+        authenticate_headers(&state, &headers)?
+    };
+    let format = query.get("format").map(String::as_str).unwrap_or("zip");
+    let (filename, content_type, bytes) = ops::export_challenge(&state, &auth, &key, format)?;
+    Ok(attachment_response(&filename, &content_type, bytes))
+}
+
+pub async fn export_batch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<QueryMap>,
+) -> Result<Response, HiveError> {
+    let auth = if let Some(token) = query.get("token").filter(|t| !t.is_empty()) {
+        tokens::authenticate(&state, token)
+            .ok_or_else(|| HiveError::unauthorized("invalid Hive token"))?
+    } else {
+        authenticate_headers(&state, &headers)?
+    };
+    let status = query.get("status").map(String::as_str).unwrap_or("solved");
+    let (filename, bytes) = ops::export_batch_zip(&state, &auth, status)?;
+    Ok(attachment_response(&filename, "application/zip", bytes))
+}

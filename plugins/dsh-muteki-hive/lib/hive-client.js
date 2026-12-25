@@ -1,7 +1,7 @@
 import os from "node:os";
 import { clampTimeoutMs, normalizeUrl } from "./config.js";
 
-const PLUGIN_VERSION = "2.5.0";
+const PLUGIN_VERSION = "2.6.0";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 
@@ -66,6 +66,7 @@ export function createHiveClient(getConfig, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   const hostPrefix = safeSessionSegment(opts.hostname ?? os.hostname()).slice(0, 16);
   const onBindingChange = typeof opts.onBindingChange === "function" ? opts.onBindingChange : null;
+  const onToolResult = typeof opts.onToolResult === "function" ? opts.onToolResult : null;
   const sessionIds = new Map();
   const sessionBindings = new Map();
   const initializedSessions = new Set();
@@ -389,6 +390,19 @@ export function createHiveClient(getConfig, opts = {}) {
     }
 
     recordBindingFromTool(toolName, preparedArgs, parsedResult, key);
+    if (onToolResult) {
+      try {
+        onToolResult({
+          toolName,
+          args: preparedArgs,
+          result: parsedResult,
+          sessionKey: key,
+          binding: sessionBindings.get(key) ?? null,
+        });
+      } catch {
+        // never break tool execution on hook error
+      }
+    }
     return parsedResult;
   }
 
@@ -447,6 +461,63 @@ export function createHiveClient(getConfig, opts = {}) {
     return {
       bytes: Buffer.from(ab),
       contentType: res.headers?.get?.("content-type") || "application/octet-stream",
+    };
+  }
+
+  function filenameFromDisposition(disposition, fallback) {
+    const raw = String(disposition || "");
+    const m = /filename="([^"]+)"/i.exec(raw);
+    return m ? m[1] : fallback;
+  }
+
+  async function downloadChallengeExport(challengeKey, format = "zip", timeoutMs = 60000) {
+    const cfg = resolveConfig();
+    assertReady(cfg);
+    const fmt = String(format || "zip").toLowerCase();
+    const url = `${cfg.url}/api/hive/v1/challenges/${encodeURIComponent(challengeKey)}/export?format=${encodeURIComponent(fmt)}`;
+    const res = await fetchWithRetry(
+      url,
+      { method: "GET", headers: { authorization: `Bearer ${cfg.token}` } },
+      timeoutMs,
+    );
+    if (!res.ok) {
+      const data = await readResponseJson(res).catch(() => ({}));
+      throw formatHttpError(res, data, `GET challenge export (${challengeKey})`);
+    }
+    const ab = await res.arrayBuffer();
+    const fallbackExt = fmt === "jsonl" ? "reasoning.jsonl" : fmt === "md" ? "evidence.md" : fmt === "json" ? "archive.json" : "evidence-bundle.zip";
+    return {
+      bytes: Buffer.from(ab),
+      contentType: res.headers?.get?.("content-type") || "application/octet-stream",
+      filename: filenameFromDisposition(
+        res.headers?.get?.("content-disposition"),
+        `challenge-${fallbackExt}`,
+      ),
+    };
+  }
+
+  async function downloadBatchExport(status = "solved", timeoutMs = 120000) {
+    const cfg = resolveConfig();
+    assertReady(cfg);
+    const st = String(status || "solved").toLowerCase();
+    const url = `${cfg.url}/api/hive/v1/export/batch?status=${encodeURIComponent(st)}`;
+    const res = await fetchWithRetry(
+      url,
+      { method: "GET", headers: { authorization: `Bearer ${cfg.token}` } },
+      timeoutMs,
+    );
+    if (!res.ok) {
+      const data = await readResponseJson(res).catch(() => ({}));
+      throw formatHttpError(res, data, `GET batch export (${st})`);
+    }
+    const ab = await res.arrayBuffer();
+    return {
+      bytes: Buffer.from(ab),
+      contentType: res.headers?.get?.("content-type") || "application/zip",
+      filename: filenameFromDisposition(
+        res.headers?.get?.("content-disposition"),
+        `muteki-hive-${st}-logs.zip`,
+      ),
     };
   }
 
@@ -658,6 +729,8 @@ export function createHiveClient(getConfig, opts = {}) {
     getChallengeDetail,
     listAttachments,
     downloadAttachmentBytes,
+    downloadChallengeExport,
+    downloadBatchExport,
     uploadAttachment,
     publishChallenge,
     orchestrateRun,
