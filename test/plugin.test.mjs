@@ -1118,4 +1118,90 @@ describe("lossless reasoning log export v2.5", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v2.6 auto-sync order (cancel -> flush -> sync), hive_submit_flag hook, and att_id compatibility", async () => {
+    // 1. realtime bridge cancels BEFORE syncing logs and also syncs on directive_stop
+    const order = [];
+    const fakeClient = {
+      markBindingSolved: () => {},
+      pollEvents: async () => ({ events: [], latest_id: 0 }),
+      openEventsStream: async () => ({ ok: false, status: 500 }),
+    };
+    const bridge = createRealtimeBridge({
+      ctx: { get: () => undefined },
+      client: fakeClient,
+      getConfig: () => ({ autoStopOnSolved: true, autoUploadTranscript: true, notifyOnCandidateFlag: true }),
+      dispatchMessage: async (_ctx, _sid, text) => {
+        order.push(text.includes("停机指令") ? "dispatch_stop" : "dispatch_solved");
+      },
+      cancelSession: async () => {
+        order.push("cancel");
+      },
+      onSolvedTranscriptSync: async (_sid, _b, reason) => {
+        order.push(`sync:${reason}`);
+        return { ok: true, reasoningBlocks: 3, subagentCount: 1, totalTokens: 1200 };
+      },
+      onSlotEnded: (_sid, reason) => {
+        order.push(`ended:${reason}`);
+      },
+      pollIntervalMs: 60000,
+      enableSse: false,
+      stopDelayMs: 0,
+      postStopSyncDelayMs: 0,
+    });
+    bridge.watchSession("s-order", { runId: "r-1", challengeKey: "web:1", challengeName: "Test", workerId: "w1" });
+    await bridge.handleEventForTest("s-order", { id: 1, kind: "flag_confirmed", data: { flag: "flag{ok}", solved: true } });
+    assert.deepEqual(order, ["cancel", "dispatch_solved", "sync:flag_confirmed", "ended:solved"]);
+    await bridge.handleEventForTest("s-order", { id: 2, kind: "platform_directive", data: { directive_id: "d1", action: "stop", message: "halt" } });
+    assert.deepEqual(order.slice(4), ["cancel", "dispatch_stop", "sync:directive_stop", "ended:directive_stop"]);
+    bridge.disposeAll();
+
+    // 2. onToolResult fires after hive_submit_flag and delivers binding
+    const seenHooks = [];
+    const client = createHiveClient(
+      () => ({ enabled: true, url: "http://127.0.0.1:19999", token: "mh_x" }),
+      {
+        onToolResult: (ev) => seenHooks.push(ev),
+        fetchImpl: async (_url, init) => {
+          const reqBody = JSON.parse(init.body);
+          let result = { structuredContent: { ok: true } };
+          if (reqBody.method === "initialize") result = { serverInfo: { name: "mock" }, protocolVersion: "2025-03-26" };
+          else if (reqBody.params?.name === "hive_join") {
+            result = { structuredContent: { challenge_key: "web:hook", run_id: "r-hook", worker_id: "w-hook" } };
+          } else if (reqBody.params?.name === "hive_submit_flag") {
+            result = { structuredContent: { ok: true, status: "candidate" } };
+          }
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: reqBody.id ?? 1, result }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    );
+    await client.callTool("hive_join", { challenge_key: "web:hook" }, "sess-hook");
+    await client.callTool("hive_submit_flag", { flag: "flag{hook}" }, "sess-hook");
+    assert.equal(seenHooks.some((h) => h.toolName === "hive_submit_flag" && h.binding?.challengeKey === "web:hook"), true);
+
+    // 3. pullChallengeAttachments supports server `att_id` field (without `id`)
+    const dir = makeTempDir();
+    try {
+      const bin = Buffer.from("ELF_DATA");
+      const sha = crypto.createHash("sha256").update(bin).digest("hex");
+      const pulled = await pullChallengeAttachments({
+        client: {
+          downloadAttachmentBytes: async (_ck, attId) => {
+            assert.equal(attId, "att_abc12345");
+            return { bytes: bin, contentType: "application/octet-stream" };
+          },
+        },
+        challengeKey: "pwn:1",
+        targetDir: dir,
+        attachments: [{ att_id: "att_abc12345", filename: "vuln", size: bin.length, sha256: sha }],
+      });
+      assert.equal(pulled.files.length, 1);
+      assert.equal(pulled.files[0].id, "att_abc12345");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

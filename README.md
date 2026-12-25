@@ -16,7 +16,10 @@
   - 自动订阅所加入题目的实时事件（SSE 长连接 + 4 秒 JSON 轮询双保险，兼容 Cloudflare Tunnel 与旧版 Hive）。
   - 队友或平台确认出 Flag（`flag_confirmed`）、队长下发 `stop` 指令时，**立即自动中断当前 DSH 任务**并写入收工提示，避免多机重复跑。
   - 支持平台向指定终端或全队广播 `message`（提醒）/ `steer`（转向）/ `stop`（停机）；队友提交候选 Flag、假 Flag 驳回重开、动态靶机换地址都会实时推送到会话。
-- **比赛级无损模型推理日志导出（v2.5 新增）**：
+- **出 Flag 自动同步 + 一键导出全队/全套比赛包（v2.6 新增）**：
+  - 调用 `hive_submit_flag` 提交候选 Flag、平台确认解出（`flag_confirmed`）或收到队长 `stop` 指令时，**先完成停机收尾，再自动无损同步 `.md` + `.jsonl` 到 Hive 服务端（同会话自动覆盖更新不重复，失败自动重试 3 次）**，并自动在 `~/.dsh/muteki-hive-exports/` 保存一份本地 4 文件比赛包（`SHA256SUMS.txt`）。
+  - 题板与 Web 指挥台新增 **`📦 一键下载完整比赛包 (.zip)`**（单题合并全队 `00-merged-reasoning.jsonl` + `01-merged-conversation.md` + `02-archive.json` + `raw/*` + `SHA256SUMS.txt`）与 **`📦 导出全部已解题 (.zip)`**。
+- **比赛级无损模型推理日志导出（v2.5）**：
   - 直接解析 DSH v4 多帧 Zstd 会话日志（支持当前活跃会话和历史已关闭会话），**零截断**完整保留每一步 `reasoning` 思考链、工具调用参数与完整返回、模型/推理强度、`input/output/cache` Token 统计、系统提示词以及全部递归 **subagent 子智能体**推理日志。
   - 支持导出 **`reasoning.jsonl`（比赛推荐原始日志，含末尾 SHA256 完整性校验行）**、完整可读 `.md` 报告、结构化 `.json`，或一键打包全套比赛目录（含 `SHA256SUMS.txt`）至 `~/.dsh/muteki-hive-exports/`。
   - 同步到 Hive 网页端时会同时上传 `.md` + `.jsonl` 两份完整日志（超过 45MB 自动精简重复 tool schema 适配平台 50MB 上限），并自动排除在题目附件下载与 CCB 备份之外。

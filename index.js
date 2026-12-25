@@ -38,6 +38,112 @@ export function apply(ctx, config = {}) {
 
   let realtime = null;
   let autopilot = null;
+  const syncStatusMap = new Map();
+  const syncLocks = new Map();
+  const syncRetryDelayMs =
+    typeof configOpts.syncRetryDelayMs === "number" ? configOpts.syncRetryDelayMs : 2000;
+  const flagSubmitSyncDelayMs =
+    typeof configOpts.flagSubmitSyncDelayMs === "number" ? configOpts.flagSubmitSyncDelayMs : 1500;
+
+  function getSyncStatus(sessionKey) {
+    if (!sessionKey) return null;
+    return syncStatusMap.get(String(sessionKey)) ?? null;
+  }
+
+  async function syncSessionLogs(sessionKey, binding, reason = "manual") {
+    const sid = String(sessionKey || "").trim();
+    const effKey = String(binding?.challengeKey || "").trim();
+    if (!sid || !effKey) return null;
+
+    const lock = syncLocks.get(sid);
+    if (lock && lock.inFlight) {
+      lock.pendingReason = reason;
+      lock.pendingBinding = binding || lock.pendingBinding;
+      return lock.promise;
+    }
+
+    const runSync = async (curBinding, curReason) => {
+      syncStatusMap.set(sid, {
+        ...(syncStatusMap.get(sid) || {}),
+        status: "syncing",
+        reason: curReason,
+        at: Date.now(),
+        error: null,
+      });
+      const cfg = getConfig();
+      const saveLocal =
+        cfg.autoSaveLocalBundleOnSolved !== false &&
+        (curReason === "flag_confirmed" || curReason === "flag_submitted");
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const res = await uploadSessionTranscript({
+            ctx,
+            client,
+            getConfig,
+            sessionId: sid,
+            runId: curBinding?.runId,
+            challengeKey: curBinding?.challengeKey,
+            includeSubagents: true,
+            includeSystem: true,
+            dshHome: loadOpts.dshHome,
+            saveLocalBundle: saveLocal,
+          });
+          const statusDoc = {
+            status: "synced",
+            reason: curReason,
+            at: Date.now(),
+            filename: res.filename,
+            jsonlFilename: res.jsonlFilename,
+            reasoningBlocks: res.reasoningBlocks,
+            subagentCount: res.subagentCount,
+            totalTokens: res.totalTokens,
+            localDir: res.localBundle?.dir || "",
+            integrity: res.integrity,
+            error: null,
+          };
+          syncStatusMap.set(sid, statusDoc);
+          return res;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2 && syncRetryDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, syncRetryDelayMs * (attempt + 1)));
+          }
+        }
+      }
+      const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || "sync failed");
+      syncStatusMap.set(sid, {
+        ...(syncStatusMap.get(sid) || {}),
+        status: "error",
+        reason: curReason,
+        at: Date.now(),
+        error: errMsg,
+      });
+      throw lastErr || new Error(errMsg);
+    };
+
+    const entry = { inFlight: true, pendingReason: null, pendingBinding: binding, promise: null };
+    syncLocks.set(sid, entry);
+    entry.promise = (async () => {
+      let curReason = reason;
+      let curBinding = binding;
+      let lastRes = null;
+      try {
+        while (true) {
+          entry.pendingReason = null;
+          lastRes = await runSync(curBinding, curReason);
+          if (!entry.pendingReason) break;
+          curReason = entry.pendingReason;
+          curBinding = entry.pendingBinding || curBinding;
+        }
+        return lastRes;
+      } finally {
+        entry.inFlight = false;
+        syncLocks.delete(sid);
+      }
+    })();
+    return entry.promise;
+  }
 
   const client = createHiveClient(getConfig, {
     fetchImpl: configOpts.fetchImpl,
@@ -58,6 +164,20 @@ export function apply(ctx, config = {}) {
         } else if (type === "left" && sessionKey) {
           autopilot.notifyLeft(sessionKey);
         }
+      }
+    },
+    onToolResult({ toolName, result, sessionKey, binding }) {
+      const cfg = getConfig();
+      if (cfg.autoUploadTranscript === false || !binding?.challengeKey) return;
+      if (toolName === "hive_submit_flag" && result && result.ok !== false) {
+        const trigger = () => syncSessionLogs(sessionKey, binding, "flag_submitted").catch(() => null);
+        if (flagSubmitSyncDelayMs <= 0) trigger();
+        else {
+          const t = setTimeout(trigger, flagSubmitSyncDelayMs);
+          if (t && typeof t.unref === "function") t.unref();
+        }
+      } else if (toolName === "hive_flag_verdict" && result && result.solved === true) {
+        syncSessionLogs(sessionKey, binding, "flag_confirmed").catch(() => null);
       }
     },
   });
@@ -98,21 +218,15 @@ export function apply(ctx, config = {}) {
     getConfig,
     dispatchMessage: dispatchSessionMessage,
     cancelSession,
-    onSolvedTranscriptSync: (sessionKey, binding) =>
-      uploadSessionTranscript({
-        ctx,
-        client,
-        getConfig,
-        sessionId: sessionKey,
-        runId: binding?.runId,
-        challengeKey: binding?.challengeKey,
-      }).catch(() => null),
+    onSolvedTranscriptSync: (sessionKey, binding, reason) =>
+      syncSessionLogs(sessionKey, binding, reason || "flag_confirmed"),
     onSlotEnded: (sessionKey, reason, binding) => {
       if (autopilot) autopilot.notifySlotEnded(sessionKey, reason, binding);
     },
     ...(typeof configOpts.pollIntervalMs === "number" ? { pollIntervalMs: configOpts.pollIntervalMs } : {}),
     ...(typeof configOpts.enableSse === "boolean" ? { enableSse: configOpts.enableSse } : {}),
     ...(typeof configOpts.stopDelayMs === "number" ? { stopDelayMs: configOpts.stopDelayMs } : {}),
+    ...(typeof configOpts.postStopSyncDelayMs === "number" ? { postStopSyncDelayMs: configOpts.postStopSyncDelayMs } : {}),
   });
 
   // 1. Register all 22 native hive_* tools
@@ -180,6 +294,8 @@ export function apply(ctx, config = {}) {
       autopilot,
       starter,
       ccbBackup,
+      getSyncStatus,
+      syncSessionLogs,
       configOpts: {
         ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
         ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),

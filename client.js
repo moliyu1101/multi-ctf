@@ -371,6 +371,10 @@ window.__ModuleLoader__.load({
       var cfgAutoUpload = cfgAutoUploadPair[0];
       var setCfgAutoUpload = cfgAutoUploadPair[1];
 
+      var cfgAutoLocalPair = useState(true);
+      var cfgAutoLocal = cfgAutoLocalPair[0];
+      var setCfgAutoLocal = cfgAutoLocalPair[1];
+
       // CCB backup settings state
       var cbEnabledPair = useState(false);
       var cbEnabled = cbEnabledPair[0];
@@ -563,6 +567,7 @@ window.__ModuleLoader__.load({
               setCfgAutoStop(data.config.autoStopOnSolved !== false);
               setCfgCandNotify(data.config.notifyOnCandidateFlag !== false);
               setCfgAutoUpload(data.config.autoUploadTranscript !== false);
+              setCfgAutoLocal(data.config.autoSaveLocalBundleOnSolved !== false);
               if (data.config.backup) {
                 setCbEnabled(Boolean(data.config.backup.enabled));
                 setCbAutoSync(data.config.backup.autoSync !== false);
@@ -915,6 +920,7 @@ window.__ModuleLoader__.load({
           autoStopOnSolved: cfgAutoStop,
           notifyOnCandidateFlag: cfgCandNotify,
           autoUploadTranscript: cfgAutoUpload,
+          autoSaveLocalBundleOnSolved: cfgAutoLocal,
           backup: backupPatch,
           autopilot: autopilotPatch,
         };
@@ -1309,7 +1315,17 @@ window.__ModuleLoader__.load({
                 }, f[1]);
               }),
             ),
-            h("span", { className: "mh-muted" }, "共 " + filtered.length + " 题 · 8s 自动刷新"),
+            h(
+              "div",
+              { className: "mh-row" },
+              h("span", { className: "mh-muted" }, "共 " + filtered.length + " 题 · 8s 自动刷新"),
+              h("a", {
+                className: "mh-btn is-sm is-primary",
+                href: API_BASE + "/export-all?status=solved",
+                download: "muteki-hive-solved-logs.zip",
+                title: "一键打包下载所有已解题的全队推理日志与对话（含原始 JSONL + SHA256SUMS.txt）",
+              }, "📦 导出全部已解题 (.zip)"),
+            ),
           ),
           filtered.length === 0
             ? h("div", { className: "mh-empty" }, "当前筛选下暂无题目，可切换到「发布题目」创建新题。")
@@ -1572,7 +1588,7 @@ window.__ModuleLoader__.load({
                       })))),
                 chalAtts.length > 0
                   ? chalAtts.map(function (a, i) {
-                      var aId = String(a.id || a.attachment_id || "");
+                      var aId = String(a.att_id || a.id || a.attachment_id || "");
                       var aName = String(a.filename || a.name || "attachment");
                       var dlHref = API_BASE + "/download-attachment?challengeKey=" + encodeURIComponent(ckNow) + "&attId=" + encodeURIComponent(aId) + "&filename=" + encodeURIComponent(aName);
                       return h("div", { key: i, className: "mh-list-item mh-between" },
@@ -1584,7 +1600,7 @@ window.__ModuleLoader__.load({
                 ? h("div", null,
                     h("p", { className: "mh-detail-sec" }, "终端推理日志 / 证据（" + trAtts.length + "）"),
                     trAtts.map(function (a, i) {
-                      var aId = String(a.id || a.attachment_id || "");
+                      var aId = String(a.att_id || a.id || a.attachment_id || "");
                       var aName = String(a.filename || a.name || "transcript.md");
                       var icon = /\.jsonl$/i.test(aName) ? "🧠 " : "📄 ";
                       var dlHref = API_BASE + "/download-attachment?challengeKey=" + encodeURIComponent(ckNow) + "&attId=" + encodeURIComponent(aId) + "&filename=" + encodeURIComponent(aName);
@@ -1769,7 +1785,14 @@ window.__ModuleLoader__.load({
                   checked: cfgAutoUpload,
                   onChange: function (e) { setCfgAutoUpload(e.target.checked); },
                 }),
-                "解出/离开时自动同步对话到网页端")),
+                "出 Flag / 停机 / 离开时自动同步完整对话与推理日志到网页端"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgAutoLocal,
+                  onChange: function (e) { setCfgAutoLocal(e.target.checked); },
+                }),
+                "解出 Flag 时同时自动保存本地全套比赛包 (~/.dsh/muteki-hive-exports/)")),
             h("div", { className: "mh-row", style: { paddingTop: "4px" } },
               h("button", {
                 type: "button",
@@ -2008,6 +2031,16 @@ window.__ModuleLoader__.load({
                       binding.intent && binding.intent.intentId
                         ? h("span", { className: "mh-muted mh-mono" }, "任务 " + binding.intent.intentId)
                         : null,
+                      state && state.syncStatus
+                        ? h("span", {
+                            className: "mh-pill " + (state.syncStatus.status === "synced" ? "is-ok" : (state.syncStatus.status === "error" ? "is-err" : "is-info")),
+                            title: state.syncStatus.error || (state.syncStatus.localDir ? "本地备份：" + state.syncStatus.localDir : "已同步至平台"),
+                          }, state.syncStatus.status === "syncing"
+                            ? "☁️ 日志同步中…"
+                            : state.syncStatus.status === "synced"
+                              ? "✅ 日志已同步" + (state.syncStatus.reasoningBlocks ? " (" + state.syncStatus.reasoningBlocks + "推理块)" : "")
+                              : "⚠ 同步失败")
+                        : null,
                     )
                   : h("span", { className: "mh-muted" }, "尚未加入任何题目"),
               ),
@@ -2087,11 +2120,30 @@ window.__ModuleLoader__.load({
                   h("div", { className: "mh-between" },
                     h("strong", { style: { fontSize: "15px" } }, "📦 导出完整模型推理日志（比赛提交）"),
                     h("button", { type: "button", className: "mh-btn is-sm", onClick: function () { setExpOpen(false); } }, "关闭")),
-                  expChallenge
-                    ? h("div", { className: "mh-muted" }, "关联题目：" + (expChallenge.name || challengeKeyOf(expChallenge)))
+                  expChallenge && challengeKeyOf(expChallenge)
+                    ? h("div", { className: "mh-card is-soft", style: { padding: "10px 12px", gap: "8px" } },
+                        h("div", { className: "mh-between" },
+                          h("strong", { style: { fontSize: "13px" } }, "🌐 一键导出本题全队完整日志（" + (expChallenge.name || challengeKeyOf(expChallenge)) + "）")),
+                        h("div", { className: "mh-muted" }, "服务端自动合并所有已同步终端的原始 JSONL 推理日志、Markdown 对话报告与 Hive 黑板证据链，并附带 SHA256SUMS.txt。"),
+                        h("div", { className: "mh-row" },
+                          h("a", {
+                            className: "mh-btn is-primary is-sm",
+                            href: API_BASE + "/export-team?challengeKey=" + encodeURIComponent(challengeKeyOf(expChallenge)) + "&format=zip",
+                            download: "evidence-bundle.zip",
+                          }, "📦 下载全队完整比赛包 (.zip · 推荐)"),
+                          h("a", {
+                            className: "mh-btn is-sm",
+                            href: API_BASE + "/export-team?challengeKey=" + encodeURIComponent(challengeKeyOf(expChallenge)) + "&format=jsonl",
+                            download: "reasoning.jsonl",
+                          }, "⬇ 全队合并 (.jsonl)"),
+                          h("a", {
+                            className: "mh-btn is-sm",
+                            href: API_BASE + "/export-team?challengeKey=" + encodeURIComponent(challengeKeyOf(expChallenge)) + "&format=md",
+                            download: "evidence.md",
+                          }, "⬇ 全队合并 (.md)")))
                     : null,
                   h("div", { className: "mh-field" },
-                    h("label", { className: "mh-label" }, "选择要导出的 DSH 会话（含历史已关闭会话）"),
+                    h("label", { className: "mh-label" }, "导出本机指定 DSH 会话（含历史已关闭会话）"),
                     h("select", {
                       className: "mh-select",
                       value: expSessionId,
