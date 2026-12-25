@@ -212,12 +212,28 @@ if ($Doctor) {
   "    DSH_HOME    : $DshHome"
   "    Profile     : $Profile ($profileDir)"
   $pjInstalled = Join-Path $pluginDir "package.json"
+  $instVer = ""
+  $instClientSha = ""
   if (Test-Path $pjInstalled) {
-    $v = (Get-Content $pjInstalled -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    $instVer = (Get-Content $pjInstalled -Raw -Encoding UTF8 | ConvertFrom-Json).version
     $sha = (Get-Sha256 (Join-Path $pluginDir "index.js")).Substring(0, 12)
-    Ok "插件目录已存在：v$v (index.js=$sha)"
+    $instClientSha = (Get-Sha256 (Join-Path $pluginDir "client.js")).Substring(0, 12)
+    Ok "插件目录已存在：v$instVer (index.js=$sha, client.js=$instClientSha)"
   } else {
     Warn "插件目录未安装：$pluginDir"
+  }
+  $nmDir = Join-Path $profileDir "node_modules\$Plugin"
+  $nmPj = Join-Path $nmDir "package.json"
+  if (Test-Path $nmPj) {
+    $nmVer = (Get-Content $nmPj -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    $nmClientSha = (Get-Sha256 (Join-Path $nmDir "client.js")).Substring(0, 12)
+    if ($instVer -and $nmVer -eq $instVer -and $nmClientSha -eq $instClientSha) {
+      Ok "运行时 node_modules 已同步：v$nmVer (client.js=$nmClientSha)"
+    } else {
+      Warn "运行时 node_modules 版本不一致！实际加载 v$nmVer (client.js=$nmClientSha)，源目录 v$instVer (client.js=$instClientSha)。请重新运行 install.ps1 修复！"
+    }
+  } else {
+    Warn "运行时 node_modules 缺失：$nmDir"
   }
   $profilePj = Join-Path $profileDir "package.json"
   if (Test-Path $profilePj) {
@@ -273,13 +289,33 @@ Step "注册到 profile '$Profile'"
 if ($Profile.ToLowerInvariant() -eq "desktop") {
   $pnpmCmd = Get-DshBundledPnpm
   if ($null -eq $pnpmCmd) { Die "找不到 pnpm（未检测到 DSH 内置 pnpm，系统 PATH 中也无 pnpm）" }
-  $pnpmArgs = @($pnpmCmd.Prefix) + @("add", "--force", "file:../../plugins/$Plugin")
+  $nmDir = Join-Path $profileDir "node_modules\$Plugin"
+  if (Test-Path -LiteralPath $nmDir) {
+    $nmItem = Get-Item -LiteralPath $nmDir -Force
+    if (-not $nmItem.LinkType) {
+      Remove-Item -LiteralPath $nmDir -Recurse -Force
+    }
+  }
+  $pnpmArgs = @($pnpmCmd.Prefix) + @("add", "--force", "link:../../plugins/$Plugin")
   Push-Location $profileDir
   try {
     & $pnpmCmd.File @pnpmArgs
-    if ($LASTEXITCODE -ne 0) { Die "pnpm add 失败（exit $LASTEXITCODE）" }
+    if ($LASTEXITCODE -ne 0) {
+      Warn "pnpm link 失败，尝试回退到同步复制 node_modules\$Plugin"
+    }
   } finally {
     Pop-Location
+  }
+  # 双重校验：确保运行时实际加载的 node_modules\dsh-muteki-hive 与源目录完全一致
+  $srcClient = Join-Path $pluginDir "client.js"
+  $dstClient = Join-Path $nmDir "client.js"
+  $inSync = (Test-Path -LiteralPath $dstClient) -and ((Get-Sha256 $srcClient) -eq (Get-Sha256 $dstClient))
+  if (-not $inSync) {
+    if (Test-Path -LiteralPath $nmDir) { Remove-Item -LiteralPath $nmDir -Recurse -Force }
+    Copy-TreeVerified $pluginDir $nmDir
+    Ok "已强制同步运行时目录：$nmDir (v$ver)"
+  } else {
+    Ok "运行时目录校验一致：$nmDir (v$ver)"
   }
 } else {
   $dsh = Get-DshCommand

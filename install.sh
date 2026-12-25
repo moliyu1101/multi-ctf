@@ -50,6 +50,10 @@ find_node_bin() {
 
 run_add() {
   if [ "$PROFILE" = "desktop" ]; then
+    local nm_dir="$PROFILE_DIR/node_modules/$PLUGIN"
+    if [ -d "$nm_dir" ] && [ ! -L "$nm_dir" ]; then
+      rm -rf "$nm_dir"
+    fi
     for cand_rt in \
       "$DSH_HOME/dsh-runtimes/dsh-primary-runtime/dependencies" \
       "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies" \
@@ -61,12 +65,12 @@ run_add() {
       for nbin in "$cand_rt/node/bin/node" "$cand_rt/node/node"; do [ -x "$nbin" ] && bn="$nbin" && break; done
       for pbin in "$cand_rt/pnpm/bin/pnpm.mjs" "$cand_rt/pnpm/bin/pnpm.cjs"; do [ -f "$pbin" ] && bp="$pbin" && break; done
       if [ -n "$bn" ] && [ -n "$bp" ]; then
-        (cd "$PROFILE_DIR" && "$bn" "$bp" add --force "file:../../plugins/$PLUGIN")
+        (cd "$PROFILE_DIR" && "$bn" "$bp" add --force "link:../../plugins/$PLUGIN")
         return 0
       fi
     done
     if command -v pnpm >/dev/null 2>&1; then
-      (cd "$PROFILE_DIR" && pnpm add --force "file:../../plugins/$PLUGIN")
+      (cd "$PROFILE_DIR" && pnpm add --force "link:../../plugins/$PLUGIN")
       return 0
     fi
     die "未找到 pnpm（请确认已安装 DeepSeek Harness 或 pnpm）"

@@ -1979,7 +1979,12 @@ window.__ModuleLoader__.load({
             h("div", null,
               h("h1", { className: "mh-title" }, "Muteki Hive 协同蜂群"),
               h("p", { className: "mh-sub" },
-                meToken ? ("身份：" + (meToken.owner || meToken.label || "member") + " (" + (meToken.role || (isAdmin ? "admin" : "member")) + ")") : "多机多智能体 CTF 协同平台 v2.1")),
+                (function () {
+                  var verStr = (state && state.version) ? ("v" + state.version) : "v2.6.0";
+                  return meToken
+                    ? ("身份：" + (meToken.owner || meToken.label || "member") + " (" + (meToken.role || (isAdmin ? "admin" : "member")) + ") · " + verStr)
+                    : ("多机多智能体 CTF 协同平台 " + verStr);
+                })())),
           ),
           h(
             "div",
