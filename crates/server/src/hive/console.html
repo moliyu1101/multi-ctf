@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Muteki Hive v2.1 · 智能体协作指挥台</title>
+<title>Muteki Hive v2.7 · 智能体协作指挥台</title>
 <style>
   :root {
     --bg: #070a0f; --panel: #0e141d; --panel-2: #141c28; --panel-3: #1b2535;
@@ -20,7 +20,7 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; background: radial-gradient(1200px 620px at 82% -12%, rgba(56,189,248,.10), transparent 62%), radial-gradient(900px 520px at 10% 105%, rgba(192,132,252,.07), transparent 60%), var(--bg); color: var(--text); font: 13.5px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; min-height: 100vh; }
   a { color: var(--accent); text-decoration: none; }
-  header { position: sticky; top: 0; z-index: 25; backdrop-filter: blur(14px); background: rgba(9,13,19,.88); border-bottom: 1px solid var(--line); padding: 11px 20px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  header { position: sticky; top: 0; z-index: 25; backdrop-filter: blur(14px); background: rgba(9,13,19,.88); border-bottom: 1px solid var(--line); padding: 10px 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15.5px; letter-spacing: .3px; }
   .brand .hex { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(135deg, #0ea5e9, #8b5cf6); display: grid; place-items: center; font-size: 13px; color: #fff; box-shadow: 0 0 18px rgba(14,165,233,.35); }
   .brand span { color: var(--accent); }
@@ -31,7 +31,7 @@
   .spacer { flex: 1; }
   input, select, textarea { background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 7px 10px; font: inherit; outline: none; transition: border-color .15s; }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-  input.tok { width: 190px; font-family: var(--mono); font-size: 12px; }
+  input.tok { width: 148px; font-family: var(--mono); font-size: 12px; }
   button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 11px; font: inherit; font-weight: 500; cursor: pointer; transition: all .14s; white-space: nowrap; }
   button:hover { border-color: var(--accent); color: var(--accent); }
   button.primary { background: linear-gradient(135deg, #0c4a6e, #1e3a5f); border-color: rgba(56,189,248,.45); color: #e0f2fe; }
@@ -44,7 +44,7 @@
   button.sm { padding: 3px 8px; font-size: 12px; border-radius: 6px; }
   button:disabled { opacity: .45; cursor: not-allowed; }
   main { max-width: 1380px; margin: 0 auto; padding: 18px 20px 72px; }
-  .status { font-size: 12px; color: var(--muted); }
+  .status { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .status.err { color: var(--bad); }
   .status.ok { color: var(--ok); }
   .filters { display: flex; gap: 7px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
@@ -166,7 +166,7 @@
 <body>
 <header>
   <div class="brand"><div class="hex">⬡</div>Muteki <span>Hive</span></div>
-  <span class="ver">v2.6</span>
+  <span class="ver">v2.7</span>
   <div class="pill-bar" id="global-stats"></div>
   <span class="spacer"></span>
   <input id="token" class="tok" type="password" placeholder="Hive Token (mh_…)" autocomplete="off">
@@ -296,8 +296,11 @@
     </div>
 
     <div class="panel">
-      <div class="panel-h"><h4>实时战术日志（SSE）</h4></div>
-      <div id="d-events" class="events"><span class="muted">等待事件…</span></div>
+      <div class="panel-h">
+        <h4>实时战术日志（SSE + 自动轮询）<span id="d-events-count" class="muted" style="font-weight:400;margin-left:8px"></span></h4>
+        <button class="sm" id="btn-events-refresh">拉取最新</button>
+      </div>
+      <div id="d-events" class="events"><span class="muted">等待实时事件…</span></div>
     </div>
   </section>
 </main>
@@ -322,6 +325,12 @@
     selectedNodeKey: null,
     graphIndex: {},
     es: null,
+    pollTimer: null,
+    lastEventId: 0,
+    seenEventIds: new Set(),
+    sseGotEvent: false,
+    liveEventCount: 0,
+    refreshing: false,
     refreshTimer: null,
     tickTimer: null,
   };
@@ -424,18 +433,19 @@
     }
   }
 
-  async function loadChallenges() {
+  async function loadChallenges(opts = {}) {
     if (!state.token) return;
     try {
       const data = await api('/api/hive/v1/challenges?status=all');
       state.challenges = data.challenges || [];
-      setStatus(`${state.me ? state.me.owner : '已连接'} · ${new Date().toLocaleTimeString()}`, 'ok');
+      setStatus(`${state.me ? state.me.owner : '已连接'} · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, 'ok');
       renderGlobalStats();
       renderList();
       refreshAutopilotBadge();
-      if (state.current) loadDetail(state.current, true);
+      if (state.current && !opts.skipDetail) loadDetail(state.current, true);
     } catch (e) {
       setStatus('连接失败: ' + e.message, 'err');
+      throw e;
     }
   }
 
@@ -528,21 +538,118 @@
     if (mode === 'graph' && state.summary) renderCollabGraph(state.summary);
   }
 
+  function updateEventsCountLabel(text) {
+    const el = $('d-events-count');
+    if (el) el.textContent = text;
+  }
+
+  function formatEventText(ev) {
+    const d = ev.data || {};
+    switch (ev.kind) {
+      case 'challenge_published': return `发布题目《${d.name || d.challenge_key || ''}》 (by ${d.created_by || ''})`;
+      case 'fact': return `[${d.fact_id || ''}] ${d.title || ''} — ${d.agent_label || d.worker_id || ''}`;
+      case 'dead_end': return `${d.reason || ''} — ${d.agent_label || d.worker_id || ''}`;
+      case 'flag_candidate': return `候选 ${d.flag || ''} — ${d.agent_label || d.worker_id || ''}（待确认）`;
+      case 'flag_confirmed': return `确认正确 ${d.flag || ''}${d.solved ? ' 🎉 已解出!' : ''}`;
+      case 'flag_rejected': return `假 Flag 驳回 ${d.flag || ''} (${d.reason || ''})`;
+      case 'progress': return `${d.agent_label || d.worker_id || ''}: ${d.summary || ''}${d.next_step ? ' → ' + d.next_step : ''}`;
+      case 'participant_joined': return `${d.agent_label || d.worker_id || ''} 加入 (${d.engine || ''})`;
+      case 'participant_offline': return `${d.agent_label || d.worker_id || ''} 失联 ${d.silent_secs || 0}s，触发任务回收`;
+      case 'participant_reconnected': return `${d.agent_label || d.worker_id || ''} 重连恢复`;
+      case 'participant_left': return `${d.worker_id || ''} 离开 (${d.reason || ''})`;
+      case 'intent_claimed': return `${d.intent_id || ''} ← ${d.holder_label || d.holder || ''}`;
+      case 'intent_released': return `${d.intent_id || ''} 已释放 (${d.reason || ''})`;
+      case 'intent_expired': return `${d.intent_id || ''} 租约过期，回收待接力`;
+      case 'intent_renewed': return `${d.intent_id || ''} 续租 (${d.holder_label || d.holder || ''})`;
+      case 'intent_completed': return `${d.intent_id || ''} 完成 (${d.result || ''}) by ${d.agent_label || d.worker_id || ''}`;
+      case 'intent_reclaimed': return `${d.intent_id || ''} 掉线回收 ×${d.reclaim_count || 1} (${d.reason || ''})`;
+      case 'orchestrated': return `新增 ${d.count || 0} 条编排任务 (${d.source || ''})`;
+      case 'challenge_updated': return d.summary || '题目已更新';
+      case 'platform_directive': return `指令 [${d.action || 'message'}] → ${d.target_label || d.target_worker_id || '全体'}: ${d.message || ''} (by ${d.from || ''})`;
+      case 'attachment_added': return `附件 ${d.filename || ''} (${fmtBytes(d.size)})`;
+      case 'artifact': return `产物 ${d.title || d.id || ''} (${d.agent_label || d.worker_id || ''})`;
+      case 'need_input': return `需要人工协助：${d.question || d.message || JSON.stringify(d)}`;
+      default: return JSON.stringify(d);
+    }
+  }
+
+  function makeEventRow(tsSec, kind, text) {
+    const row = document.createElement('div');
+    row.className = 'ev';
+    const timeStr = tsSec ? new Date(tsSec * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    row.innerHTML = `<span class="ts">${esc(timeStr)}</span><span class="k ${esc(kind)}">${esc(kind)}</span><span>${esc(text)}</span>`;
+    return row;
+  }
+
+  function renderHistoryFallback(summary) {
+    const root = $('d-events');
+    if (!root || state.liveEventCount > 0 || root.dataset.historyRendered === '1' || !summary) return;
+    const items = [];
+    const c = summary.challenge || {};
+    if (c.created_at) {
+      items.push({ ts: Number(c.created_at), kind: 'challenge_published', text: `发布题目《${c.name || c.challenge_key || ''}》 (by ${c.created_by || '-'})` });
+    }
+    (Array.isArray(summary.participants) ? summary.participants : []).forEach((p) => {
+      if (p.joined_at) items.push({ ts: Number(p.joined_at), kind: 'participant_joined', text: `${p.agent_label || p.worker_id || ''} 加入 (${p.engine || ''})` });
+      if (p.progress && p.progress.summary) {
+        items.push({ ts: Number(p.progress.at || p.last_seen || 0), kind: 'progress', text: `${p.agent_label || p.worker_id || ''}: ${p.progress.summary}${p.progress.next_step ? ' → ' + p.progress.next_step : ''}` });
+      }
+    });
+    (Array.isArray(summary.facts) ? summary.facts : []).forEach((f) => {
+      items.push({ ts: Number(f.ts || f.created_at || 0), kind: 'fact', text: `[${f.fact_id || f.id || ''}] ${f.title || ''} — ${f.actor || f.agent_label || ''}` });
+    });
+    (Array.isArray(summary.dead_ends) ? summary.dead_ends : []).forEach((d) => {
+      items.push({ ts: Number(d.ts || d.created_at || 0), kind: 'dead_end', text: `${d.reason || d.tested || ''} — ${d.actor || d.agent_label || ''}` });
+    });
+    (Array.isArray(summary.directives) ? summary.directives : []).forEach((d) => {
+      items.push({ ts: Number(d.ts || d.at || d.created_at || 0), kind: 'platform_directive', text: `指令 [${d.action || 'message'}] → ${d.target_label || d.target_worker_id || '全体'}: ${d.message || ''} (by ${d.from || ''})` });
+    });
+    (Array.isArray(summary.attachments) ? summary.attachments : []).forEach((a) => {
+      items.push({ ts: Number(a.uploaded_at || a.ts || 0), kind: 'attachment_added', text: `附件 ${a.filename || a.name || ''} (${fmtBytes(a.size)})` });
+    });
+    if (!items.length) return;
+    items.sort((a, b) => b.ts - a.ts);
+    if (root.dataset.ready === '0') root.innerHTML = '';
+    root.dataset.historyRendered = '1';
+    const histWrap = document.createElement('div');
+    histWrap.id = 'd-events-history';
+    items.slice(0, 80).forEach((it) => histWrap.appendChild(makeEventRow(it.ts, it.kind, it.text)));
+    root.appendChild(histWrap);
+    updateEventsCountLabel(`历史快照 ${items.length} 条 · 等待新实时事件`);
+  }
+
   function openDetail(key) {
     state.current = key;
     state.selectedNodeKey = null;
+    state.lastEventId = 0;
+    state.seenEventIds.clear();
+    state.sseGotEvent = false;
+    state.liveEventCount = 0;
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     $('list-view').classList.add('hidden');
     $('detail-view').classList.remove('hidden');
-    $('d-events').innerHTML = '<span class="muted">等待实时事件…</span>';
+    $('d-events').innerHTML = '<span class="muted">正在拉取实时事件…</span>';
     $('d-events').dataset.ready = '0';
+    delete $('d-events').dataset.historyRendered;
+    updateEventsCountLabel('');
+    $('d-live').textContent = '○ 同步中…';
+    $('d-live').className = 'status';
     setDetailMode(state.detailMode);
     loadDetail(key, false);
+    pollRunEvents(key, { initial: true, silent: false });
     subscribe(key);
+    state.pollTimer = setInterval(() => {
+      if (state.token && state.current === key && !document.hidden) {
+        pollRunEvents(key, { silent: true });
+      }
+    }, 3000);
   }
 
   function closeDetail() {
     state.current = null; state.summary = null; state.selectedNodeKey = null;
+    state.lastEventId = 0; state.seenEventIds.clear(); state.sseGotEvent = false; state.liveEventCount = 0;
     if (state.es) { state.es.close(); state.es = null; }
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     $('graph-wrap').classList.remove('fullscreen');
     $('detail-view').classList.add('hidden');
     $('list-view').classList.remove('hidden');
@@ -553,53 +660,89 @@
     if (state.es) state.es.close();
     const c = state.challenges.find((x) => x.challenge_key === key);
     if (!c) return;
-    const url = '/api/hive/v1/runs/' + encodeURIComponent(c.run_id) + '/events?token=' + encodeURIComponent(state.token);
+    const url = '/api/hive/v1/runs/' + encodeURIComponent(c.run_id) + '/events?after=' + encodeURIComponent(state.lastEventId) + '&token=' + encodeURIComponent(state.token);
     try {
       const es = new EventSource(url);
       state.es = es;
-      es.onopen = () => { $('d-live').textContent = '● SSE 实时'; $('d-live').className = 'status ok'; };
-      es.onerror = () => { $('d-live').textContent = '○ 重连中'; $('d-live').className = 'status err'; };
+      es.onopen = () => {
+        if (state.sseGotEvent) {
+          $('d-live').textContent = '● SSE 实时';
+          $('d-live').className = 'status ok';
+        }
+      };
+      es.onerror = () => {
+        $('d-live').textContent = '● 实时同步 (轮询兜底)';
+        $('d-live').className = 'status ok';
+      };
       ['fact','dead_end','flag','flag_candidate','flag_confirmed','flag_rejected','progress','participant_joined','participant_left','participant_offline','participant_reconnected','intent_claimed','intent_released','intent_expired','intent_reclaimed','intent_completed','intent_renewed','orchestrated','challenge_updated','attachment_added','artifact','need_input','challenge_published','platform_directive'].forEach((kind) => {
         es.addEventListener(kind, (ev) => {
+          state.sseGotEvent = true;
+          $('d-live').textContent = '● SSE 实时';
+          $('d-live').className = 'status ok';
           let payload = {}; try { payload = JSON.parse(ev.data); } catch (e) {}
-          pushEvent(payload);
-          clearTimeout(state.refreshTimer);
-          state.refreshTimer = setTimeout(() => loadDetail(key, true), 320);
+          const added = pushEvent(payload);
+          if (added) {
+            clearTimeout(state.refreshTimer);
+            state.refreshTimer = setTimeout(() => loadDetail(key, true), 320);
+          }
         });
       });
     } catch (e) {}
   }
 
-  function pushEvent(ev) {
-    const root = $('d-events');
-    if (root.dataset.ready !== '1') { root.innerHTML = ''; root.dataset.ready = '1'; }
-    const d = ev.data || {};
-    let text = '';
-    switch (ev.kind) {
-      case 'fact': text = `[${d.fact_id || ''}] ${d.title || ''} — ${d.agent_label || d.worker_id || ''}`; break;
-      case 'dead_end': text = `${d.reason || ''} — ${d.agent_label || d.worker_id || ''}`; break;
-      case 'flag_candidate': text = `候选 ${d.flag || ''} — ${d.agent_label || d.worker_id || ''}（待确认）`; break;
-      case 'flag_confirmed': text = `确认正确 ${d.flag || ''}${d.solved ? ' 🎉 已解出!' : ''}`; break;
-      case 'flag_rejected': text = `假 Flag 驳回 ${d.flag || ''} (${d.reason || ''})`; break;
-      case 'progress': text = `${d.agent_label || d.worker_id || ''}: ${d.summary || ''}${d.next_step ? ' → ' + d.next_step : ''}`; break;
-      case 'participant_joined': text = `${d.agent_label || d.worker_id || ''} 加入 (${d.engine || ''})`; break;
-      case 'participant_offline': text = `${d.agent_label || d.worker_id || ''} 失联 ${d.silent_secs || 0}s，触发任务回收`; break;
-      case 'participant_reconnected': text = `${d.agent_label || d.worker_id || ''} 重连恢复`; break;
-      case 'participant_left': text = `${d.worker_id || ''} 离开 (${d.reason || ''})`; break;
-      case 'intent_claimed': text = `${d.intent_id || ''} ← ${d.holder_label || d.holder || ''}`; break;
-      case 'intent_completed': text = `${d.intent_id || ''} 完成 (${d.result || ''}) by ${d.agent_label || d.worker_id || ''}`; break;
-      case 'intent_reclaimed': text = `${d.intent_id || ''} 掉线回收 ×${d.reclaim_count || 1} (${d.reason || ''})`; break;
-      case 'orchestrated': text = `新增 ${d.count || 0} 条编排任务 (${d.source || ''})`; break;
-      case 'challenge_updated': text = d.summary || '题目已更新'; break;
-      case 'platform_directive': text = `指令 [${d.action || 'message'}] → ${d.target_label || d.target_worker_id || '全体'}: ${d.message || ''} (by ${d.from || ''})`; break;
-      case 'attachment_added': text = `附件 ${d.filename || ''} (${fmtBytes(d.size)})`; break;
-      default: text = JSON.stringify(d);
+  async function pollRunEvents(key, opts = {}) {
+    if (!state.token || !key) return 0;
+    const c = state.challenges.find((x) => x.challenge_key === key);
+    const runId = (c && c.run_id) || (state.summary && state.summary.run && state.summary.run.run_id);
+    if (!runId) return 0;
+    try {
+      const res = await api('/api/hive/v1/runs/' + encodeURIComponent(runId) + '/events/poll?after=' + encodeURIComponent(state.lastEventId));
+      const events = Array.isArray(res.events) ? res.events.slice().sort((a, b) => Number(a.id || 0) - Number(b.id || 0)) : [];
+      let added = 0;
+      for (const ev of events) {
+        if (pushEvent(ev)) added += 1;
+      }
+      if (!state.sseGotEvent) {
+        $('d-live').textContent = '● 实时同步 (3s轮询)';
+        $('d-live').className = 'status ok';
+      }
+      if (state.liveEventCount === 0) {
+        if (state.summary) renderHistoryFallback(state.summary);
+        else if ($('d-events').dataset.ready === '0') {
+          $('d-events').innerHTML = '<span class="muted">暂无事件记录（每 3s 自动同步最新进展）</span>';
+        }
+      }
+      if (!opts.initial && added > 0) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = setTimeout(() => loadDetail(key, true), 320);
+      }
+      return added;
+    } catch (e) {
+      if (!opts.silent) toast('拉取事件失败: ' + e.message, true);
+      return 0;
     }
-    const row = document.createElement('div');
-    row.className = 'ev';
-    row.innerHTML = `<span class="ts">${new Date().toLocaleTimeString()}</span><span class="k ${esc(ev.kind)}">${esc(ev.kind)}</span><span>${esc(text)}</span>`;
+  }
+
+  function pushEvent(ev) {
+    if (!ev) return false;
+    const evId = Number(ev.id || 0);
+    if (evId > 0) {
+      if (state.seenEventIds.has(evId)) return false;
+      state.seenEventIds.add(evId);
+      state.lastEventId = Math.max(state.lastEventId, evId);
+    }
+    const root = $('d-events');
+    if (root.dataset.ready !== '1') {
+      root.innerHTML = '';
+      delete root.dataset.historyRendered;
+      root.dataset.ready = '1';
+    }
+    const row = makeEventRow(Number(ev.ts || 0), ev.kind || 'event', formatEventText(ev));
     root.prepend(row);
     while (root.childElementCount > 150) root.removeChild(root.lastChild);
+    state.liveEventCount += 1;
+    updateEventsCountLabel(`实时 ${state.liveEventCount} 条`);
+    return true;
   }
 
   async function loadDetail(key, silent) {
@@ -609,7 +752,12 @@
       const data = await api('/api/hive/v1/runs/' + encodeURIComponent(c.run_id) + '/summary');
       state.summary = data;
       renderDetail(data);
-    } catch (e) { if (!silent) setStatus('加载详情失败: ' + e.message, 'err'); }
+      setStatus(`${state.me ? state.me.owner : '已连接'} · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, 'ok');
+      if (state.liveEventCount === 0) renderHistoryFallback(data);
+    } catch (e) {
+      if (!silent) setStatus('加载详情失败: ' + e.message, 'err');
+      throw e;
+    }
   }
 
   function renderDetail(data) {
@@ -1497,7 +1645,40 @@
     connectAndLoad();
   };
   $('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('connect').click(); });
-  $('refresh').onclick = () => state.current ? loadDetail(state.current, false) : loadChallenges();
+  async function handleManualRefresh() {
+    if (!state.token) { toast('请先输入 Token 并点击连接', true); return; }
+    if (state.refreshing) return;
+    const btn = $('refresh');
+    state.refreshing = true;
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    try {
+      const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      if (state.current) {
+        await Promise.all([
+          loadChallenges({ skipDetail: true }),
+          loadDetail(state.current, false),
+          pollRunEvents(state.current, { silent: false }),
+        ]);
+        toast(`已刷新详情与日志（实时 ${state.liveEventCount} 条 · ${ts}）`);
+      } else {
+        await loadChallenges();
+        toast(`已刷新题板（共 ${state.challenges.length} 题 · ${ts}）`);
+      }
+    } catch (e) {
+      toast('刷新失败: ' + (e && e.message ? e.message : String(e)), true);
+    } finally {
+      state.refreshing = false;
+      btn.disabled = false;
+      btn.textContent = '刷新';
+    }
+  }
+  $('refresh').onclick = handleManualRefresh;
+  $('btn-events-refresh').onclick = async () => {
+    if (!state.current) return;
+    const added = await pollRunEvents(state.current, { silent: false });
+    toast(added > 0 ? `已拉取 ${added} 条新实时事件` : '当前已是最新事件');
+  };
   $('back').onclick = closeDetail;
   $('btn-autopilot').onclick = showAutopilotModal;
   $('btn-export-all').onclick = () => {
