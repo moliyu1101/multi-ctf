@@ -375,6 +375,10 @@ window.__ModuleLoader__.load({
       var cfgAutoLocal = cfgAutoLocalPair[0];
       var setCfgAutoLocal = cfgAutoLocalPair[1];
 
+      var cfgAutoTeamPair = useState(true);
+      var cfgAutoTeam = cfgAutoTeamPair[0];
+      var setCfgAutoTeam = cfgAutoTeamPair[1];
+
       // CCB backup settings state
       var cbEnabledPair = useState(false);
       var cbEnabled = cbEnabledPair[0];
@@ -568,6 +572,7 @@ window.__ModuleLoader__.load({
               setCfgCandNotify(data.config.notifyOnCandidateFlag !== false);
               setCfgAutoUpload(data.config.autoUploadTranscript !== false);
               setCfgAutoLocal(data.config.autoSaveLocalBundleOnSolved !== false);
+              setCfgAutoTeam(data.config.autoEnableAgentTeam !== false);
               if (data.config.backup) {
                 setCbEnabled(Boolean(data.config.backup.enabled));
                 setCbAutoSync(data.config.backup.autoSync !== false);
@@ -752,7 +757,8 @@ window.__ModuleLoader__.load({
           emitBindingChanged();
           var fileCount = res.downloaded && Array.isArray(res.downloaded.files) ? res.downloaded.files.length : 0;
           var extra = fileCount > 0 ? "（已自动拉取 " + fileCount + " 个附件）" : "";
-          notify("已新建会话开解「" + name + "」" + extra, false);
+          var teamTag = res.agentTeamEnabled ? " · 已开启智能体团队" : "";
+          notify("已新建会话开解「" + name + "」" + extra + teamTag, false);
           if (inDrawer && onRequestClose) onRequestClose();
           if (res.sessionId && openSessionInHost(res.sessionId)) {
             return;
@@ -842,6 +848,23 @@ window.__ModuleLoader__.load({
         });
       }
 
+      function handleSyncAllCcb() {
+        setSaveBusy(true);
+        apiPost("backup-ccb-all", {}).then(function (res) {
+          setSaveBusy(false);
+          if (res && res.ok) {
+            var msg = "全量同步完成：新同步 " + (res.synced || 0) + " 题，跳过 " + (res.skipped || 0) + " 题";
+            setCbDiag({ ok: true, summary: msg });
+            notify(msg, false);
+          } else {
+            var errMsg = (res && res.errors && res.errors[0] && res.errors[0].error) || (res && res.error) || "部分或全部同步失败";
+            setCbDiag({ ok: false, error: errMsg });
+            notify("CCB 全量同步失败：" + errMsg, true);
+          }
+          refresh(false);
+        });
+      }
+
       function toggleApCat(cat) {
         setApCats(function (prev) {
           return prev.indexOf(cat) >= 0
@@ -921,6 +944,7 @@ window.__ModuleLoader__.load({
           notifyOnCandidateFlag: cfgCandNotify,
           autoUploadTranscript: cfgAutoUpload,
           autoSaveLocalBundleOnSolved: cfgAutoLocal,
+          autoEnableAgentTeam: cfgAutoTeam,
           backup: backupPatch,
           autopilot: autopilotPatch,
         };
@@ -1004,8 +1028,12 @@ window.__ModuleLoader__.load({
             setPubName("");
             setPubTarget("");
             setPubDesc("");
-            var bkMsg = res.backup && res.backup.ok ? "（已备份至 CCB #" + res.backup.ccbChallengeId + "）" : "";
-            notify("题目发布成功" + bkMsg, false);
+            if (res.backup && res.backup.ok === false && !res.backup.skipped) {
+              notify("题目已发布，但 CCB 备份失败：" + (res.backup.error || "未知错误"), true);
+            } else {
+              var bkMsg = res.backup && res.backup.ok ? "（已备份至 CCB #" + res.backup.ccbChallengeId + "）" : "";
+              notify("题目发布成功" + bkMsg, false);
+            }
             refresh(false);
           } else {
             setPubBusy(false);
@@ -1792,7 +1820,14 @@ window.__ModuleLoader__.load({
                   checked: cfgAutoLocal,
                   onChange: function (e) { setCfgAutoLocal(e.target.checked); },
                 }),
-                "解出 Flag 时同时自动保存本地全套比赛包 (~/.dsh/muteki-hive-exports/)")),
+                "解出 Flag 时同时自动保存本地全套比赛包 (~/.dsh/muteki-hive-exports/)"),
+              h("label", { className: "mh-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: cfgAutoTeam,
+                  onChange: function (e) { setCfgAutoTeam(e.target.checked); },
+                }),
+                "新建会话开解 / 无人值守 / 本会话加入时默认开启 DSH 智能体团队协作")),
             h("div", { className: "mh-row", style: { paddingTop: "4px" } },
               h("button", {
                 type: "button",
@@ -1917,7 +1952,7 @@ window.__ModuleLoader__.load({
                   checked: cbAutoSync,
                   onChange: function (e) { setCbAutoSync(e.target.checked); },
                 }),
-                "发题/开题/传附件时自动备份")),
+                "发题（含 MCP / 网页端）/ 开题 / 传附件时自动同步至 CCB")),
             h("div", { className: "mh-field" },
               h("label", { className: "mh-label" }, "CCB 平台地址"),
               h("input", {
@@ -1950,11 +1985,27 @@ window.__ModuleLoader__.load({
                 className: "mh-btn is-sm",
                 disabled: saveBusy,
                 onClick: handleTestCcb,
-              }, "测试 CCB 连接")),
+              }, "测试 CCB 连接"),
+              h("button", {
+                type: "button",
+                className: "mh-btn is-sm is-primary",
+                disabled: saveBusy,
+                onClick: handleSyncAllCcb,
+              }, "☁️ 立即全量同步到 CCB")),
+            state && state.ccbSync && state.ccbSync.lastSyncAt > 0
+              ? h("div", { className: state.ccbSync.lastError ? "mh-banner is-err" : "mh-muted" },
+                  state.ccbSync.lastError
+                    ? "⚠ 最近自动同步 CCB 失败：" + state.ccbSync.lastError
+                    : "最近自动同步：" + new Date(state.ccbSync.lastSyncAt).toLocaleTimeString("zh-CN", { hour12: false }) +
+                      " · 已追踪 " + (state.ccbSync.trackedCount || 0) + " 题" +
+                      (state.ccbSync.lastSyncedName ? " · 最新：" + state.ccbSync.lastSyncedName : ""))
+              : null,
             cbDiag
               ? h("div", { className: "mh-banner " + (cbDiag.ok ? "is-ok" : "is-err") },
                   cbDiag.ok
-                    ? "✓ CCB 连接正常 · 延迟 " + cbDiag.latencyMs + "ms · 账号 " + cbDiag.username + " (" + cbDiag.role + ") · 已有 " + cbDiag.challengeCount + " 题"
+                    ? (cbDiag.summary
+                        ? "✓ " + cbDiag.summary
+                        : "✓ CCB 连接正常 · 延迟 " + cbDiag.latencyMs + "ms · 账号 " + cbDiag.username + " (" + cbDiag.role + ") · 已有 " + cbDiag.challengeCount + " 题")
                     : "✗ " + (cbDiag.error || "CCB 连接失败"))
               : null),
           h("div", { className: "mh-card is-soft" },
@@ -1980,7 +2031,7 @@ window.__ModuleLoader__.load({
               h("h1", { className: "mh-title" }, "Muteki Hive 协同蜂群"),
               h("p", { className: "mh-sub" },
                 (function () {
-                  var verStr = (state && state.version) ? ("v" + state.version) : "v2.6.0";
+                  var verStr = (state && state.version) ? ("v" + state.version) : "v2.7.0";
                   return meToken
                     ? ("身份：" + (meToken.owner || meToken.label || "member") + " (" + (meToken.role || (isAdmin ? "admin" : "member")) + ") · " + verStr)
                     : ("多机多智能体 CTF 协同平台 " + verStr);
