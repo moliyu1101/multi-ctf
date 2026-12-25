@@ -1,6 +1,6 @@
 {
   "name": "dsh-muteki-hive",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "Muteki Hive 协同蜂群插件（DeepSeek Harness Desktop）：出 Flag 自动双格式同步对话与推理日志、一键导出单题/全部已解题完整 ZIP 比赛包、无人值守自动参战与并发排队、一键新建会话开解、自动拉取附件、双向实时推送、CCB 备份。",
   "type": "module",
   "main": "./index.js",
@@ -43,7 +43,7 @@
     "manifestVersion": 1,
     "id": "dsh-muteki-hive",
     "name": "Muteki Hive 协同蜂群",
-    "version": "2.6.0",
+    "version": "2.7.0",
     "repo": "https://github.com/moliyu1101/multi-ctf",
     "permissions": [
       "network",

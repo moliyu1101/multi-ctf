@@ -35,6 +35,7 @@ import { createHiveClient } from "../lib/hive-client.js";
 import { buildHiveSystemPrompt } from "../lib/prompt.js";
 import { createRealtimeBridge } from "../lib/realtime.js";
 import { HIVE_TOOL_DEFS } from "../lib/tools.js";
+import { createChallengeStarter, enableSessionAgentTeam } from "../lib/web-routes.js";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "dsh-muteki-hive-test-"));
@@ -1201,6 +1202,346 @@ describe("lossless reasoning log export v2.5", () => {
       assert.equal(pulled.files.length, 1);
       assert.equal(pulled.files[0].id, "att_abc12345");
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("v2.7 default Agent Team & bulletproof CCB sync", () => {
+  test("autoEnableAgentTeam defaults to true, persists false, and sanitizes cleanly", () => {
+    const dir = makeTempDir();
+    try {
+      const configPath = path.join(dir, "muteki-hive.json");
+      const def = loadConfig({ configPath, env: {} });
+      assert.equal(def.autoEnableAgentTeam, true);
+      assert.equal(sanitizeConfig(def).autoEnableAgentTeam, true);
+
+      const saved = saveConfig({ autoEnableAgentTeam: false }, { configPath, env: {} });
+      assert.equal(saved.autoEnableAgentTeam, false);
+      assert.equal(sanitizeConfig(saved).autoEnableAgentTeam, false);
+
+      const reloaded = loadConfig({ configPath, env: {} });
+      assert.equal(reloaded.autoEnableAgentTeam, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("startChallengeSession enables agentTeams.setEnabled(agent, true) before prompt, supports fallback, and respects opt-out", async () => {
+    const dir = makeTempDir();
+    try {
+      const order = [];
+      const fakeAgent = { id: "s-new-1", session: { header: { id: "s-new-1" }, append: () => {} } };
+      const ctx = {
+        get(name) {
+          if (name === "sessionController") {
+            return {
+              create: async () => {
+                order.push("create");
+                return { sessionId: "s-new-1" };
+              },
+              rename: async () => {
+                order.push("rename");
+              },
+              prompt: async () => {
+                order.push("prompt");
+              },
+            };
+          }
+          if (name === "agents") {
+            return { get: (id) => (id === "s-new-1" ? fakeAgent : undefined) };
+          }
+          if (name === "agentTeams") {
+            return {
+              setEnabled: async (agent, enabled) => {
+                assert.equal(agent, fakeAgent);
+                assert.equal(enabled, true);
+                order.push("agentTeams.setEnabled");
+              },
+            };
+          }
+          return undefined;
+        },
+      };
+      const fakeClient = {
+        listAttachments: async () => ({ attachments: [] }),
+        callTool: async () => ({ challenge_key: "web:t1", run_id: "r1", intent: { intent_id: "i1", direction: "solve" } }),
+        getSessionBinding: () => ({ challengeKey: "web:t1", runId: "r1" }),
+      };
+
+      const starter = createChallengeStarter({
+        ctx,
+        client: fakeClient,
+        getConfig: () => ({ autoEnableAgentTeam: true }),
+        configOpts: { dshHome: dir },
+      });
+      const res = await starter.startChallengeSession({ challengeKey: "web:t1", challengeName: "TeamTest" });
+      assert.equal(res.agentTeamEnabled, true);
+      assert.equal(res.agentTeamMethod, "agentTeams.setEnabled");
+      assert.deepEqual(order, ["create", "rename", "agentTeams.setEnabled", "prompt"]);
+
+      // Fallback to session.append("team/mode", { enabled: true }) for cold session
+      const appended = [];
+      let flushed = false;
+      const coldCtx = {
+        get(name) {
+          if (name === "sessions") {
+            return {
+              get: (id) => (id === "s-cold" ? { header: { id: "s-cold" }, append: (t, d) => appended.push({ t, d }) } : undefined),
+              flush: async () => { flushed = true; },
+            };
+          }
+          return undefined;
+        },
+      };
+      const coldRes = await enableSessionAgentTeam(coldCtx, "s-cold");
+      assert.equal(coldRes.enabled, true);
+      assert.equal(coldRes.method, "session.append");
+      assert.deepEqual(appended, [{ t: "team/mode", d: { enabled: true } }]);
+      assert.equal(flushed, true);
+
+      // Opt-out via autoEnableAgentTeam: false
+      const optOrder = [];
+      const optStarter = createChallengeStarter({
+        ctx: {
+          get(name) {
+            if (name === "sessionController") {
+              return {
+                create: async () => ({ sessionId: "s-opt" }),
+                rename: async () => {},
+                prompt: async () => { optOrder.push("prompt"); },
+              };
+            }
+            if (name === "agents") return { get: () => fakeAgent };
+            if (name === "agentTeams") return { setEnabled: async () => { optOrder.push("team"); } };
+            return undefined;
+          },
+        },
+        client: fakeClient,
+        getConfig: () => ({ autoEnableAgentTeam: false }),
+        configOpts: { dshHome: dir },
+      });
+      const optRes = await optStarter.startChallengeSession({ challengeKey: "web:t2", challengeName: "OptOut" });
+      assert.equal(optRes.agentTeamEnabled, false);
+      assert.deepEqual(optOrder, ["prompt"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("plugin wires join Agent Team, MCP hive_publish_challenge CCB sync, and backup-ccb-all reconciliation", async () => {
+    const dir = makeTempDir();
+    const disposers = [];
+    const routes = new Map();
+    const tools = new Map();
+    const teamCalls = [];
+    const ccbChallenges = [];
+    let ccbShouldFail = false;
+
+    const fakeAgent = { id: "s-join-1", session: { header: { id: "s-join-1" }, append: () => {} } };
+    const ctx = {
+      tools: {
+        register: (def) => {
+          tools.set(def.name, def);
+          return () => tools.delete(def.name);
+        },
+      },
+      effect: (fn) => {
+        const d = fn();
+        if (typeof d === "function") disposers.push(d);
+      },
+      get(name) {
+        if (name === "tools") return ctx.tools;
+        if (name === "webServer") {
+          return {
+            register: ({ path: p, handler }) => {
+              routes.set(p, handler);
+              return () => routes.delete(p);
+            },
+          };
+        }
+        if (name === "agents") return { get: (id) => (id === "s-join-1" ? fakeAgent : undefined) };
+        if (name === "agentTeams") {
+          return {
+            setEnabled: async (agent, enabled) => {
+              teamCalls.push({ id: agent.id, enabled });
+            },
+          };
+        }
+        if (name === "sessionController") {
+          return { prompt: async () => {} };
+        }
+        return undefined;
+      },
+    };
+
+    const configPath = path.join(dir, "muteki-hive.json");
+    saveConfig(
+      {
+        enabled: true,
+        url: "http://hive.local",
+        token: "mh_test_tok",
+        autoEnableAgentTeam: true,
+        backup: {
+          enabled: true,
+          autoSync: true,
+          url: "http://ccb.local/ccb",
+          username: "admin",
+          password: "secret",
+        },
+      },
+      { configPath, env: {} },
+    );
+
+    let hiveList = [
+      { challenge_key: "manual:ext1", name: "FlowiseAI", category: "web", target: "http://t:1", flag_format: "flag{...}", status: "active", binary_attachments: 0 },
+    ];
+    let ccbPostCount = 0;
+
+    const hiveFetch = async (url, init) => {
+      const u = decodeURIComponent(String(url));
+      if (u.endsWith("/api/hive/v1/me")) {
+        return new Response(JSON.stringify({ token: { owner: "txy", role: "admin" } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.endsWith("/api/hive/v1/challenges")) {
+        return new Response(JSON.stringify({ challenges: hiveList }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("/api/hive/v1/challenges/manual:ext1/attachments")) {
+        return new Response(JSON.stringify({ attachments: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.endsWith("/api/hive/v1/challenges/manual:ext1")) {
+        return new Response(JSON.stringify({ challenge: { ...hiveList[0], description: "FULL_DESC_FROM_DETAIL" } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("/api/hive/v1/challenges/manual:mcp1/attachments")) {
+        return new Response(JSON.stringify({ attachments: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.endsWith("/api/hive/v1/challenges/manual:mcp1")) {
+        return new Response(JSON.stringify({ challenge: { challenge_key: "manual:mcp1", name: "McpPub", category: "web", description: "MCP_DESC" } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.endsWith("/mcp")) {
+        const body = JSON.parse(init.body);
+        if (body.method === "initialize") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "hive" } } }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+        if (body.params?.name === "hive_publish_challenge") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { structuredContent: { ok: true, challenge_key: "manual:mcp1", name: "McpPub", category: "web", description: "MCP_DESC" } } }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (body.params?.name === "hive_join") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { structuredContent: { ok: true, challenge_key: "manual:ext1", run_id: "r-ext1", worker_id: "w1" } } }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    const ccbFetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/api/auth/login")) {
+        return new Response(JSON.stringify({ token: "ccb_tok" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (ccbShouldFail) {
+        return new Response(JSON.stringify({ error: "ccb_down" }), { status: 500, headers: { "content-type": "application/json" } });
+      }
+      if (u.endsWith("/api/challenges") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ challenges: ccbChallenges }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.endsWith("/api/admin/challenges") && init?.method === "POST") {
+        ccbPostCount += 1;
+        const b = JSON.parse(init.body);
+        const doc = { id: ccbChallenges.length + 1, ...b, attachments: [] };
+        ccbChallenges.push(doc);
+        return new Response(JSON.stringify({ challenge: doc }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("/api/admin/challenges/") && init?.method === "PATCH") {
+        const b = JSON.parse(init.body);
+        const id = Number(u.split("/").pop());
+        const found = ccbChallenges.find((c) => c.id === id);
+        if (found) Object.assign(found, b);
+        return new Response(JSON.stringify({ challenge: found || b }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    applyPlugin(ctx, {
+      dshHome: dir,
+      configPath,
+      env: {},
+      fetchImpl: hiveFetch,
+      ccbFetchImpl: ccbFetch,
+      enableSse: false,
+      pollIntervalMs: 60000,
+      ccbReconcileIntervalMs: 0,
+      ccbBootDelayMs: 0,
+      autopilotBootDelayMs: 60000,
+    });
+
+    async function callRoute(method, routePath, bodyObj = null, headers = {}) {
+      const handler = routes.get(routePath);
+      assert.ok(handler, `route ${routePath} should exist`);
+      const req = new (await import("node:events")).EventEmitter();
+      req.method = method;
+      req.url = routePath;
+      req.headers = { host: "127.0.0.1:3000", ...headers };
+      let status = 200;
+      let raw = "";
+      const res = {
+        writeHead: (s) => { status = s; },
+        end: (chunk) => { raw += String(chunk || ""); },
+      };
+      const p = handler(req, res);
+      if (bodyObj !== null) req.emit("data", Buffer.from(JSON.stringify(bodyObj), "utf8"));
+      req.emit("end");
+      await p;
+      return { status, json: JSON.parse(raw || "{}") };
+    }
+
+    try {
+      const csrfRes = await callRoute("GET", "/muteki-hive/csrf");
+      const csrfHeaders = { "x-dsh-csrf": csrfRes.json.token };
+
+      // 1. POST /muteki-hive/join enables Agent Team by default
+      const joinRes = await callRoute("POST", "/muteki-hive/join", { sessionId: "s-join-1", challengeKey: "manual:ext1", autoStart: true }, csrfHeaders);
+      assert.equal(joinRes.status, 200);
+      assert.equal(joinRes.json.agentTeamEnabled, true);
+      assert.deepEqual(teamCalls, [{ id: "s-join-1", enabled: true }]);
+
+      // 2. MCP hive_publish_challenge triggers CCB backup even with no session binding
+      const pubTool = tools.get("hive_publish_challenge");
+      assert.ok(pubTool);
+      await pubTool.execute({ name: "McpPub", category: "web", description: "MCP_DESC" }, { sessionId: "fresh-unbound" });
+      for (let i = 0; i < 20 && !ccbChallenges.some((c) => c.name === "McpPub"); i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(ccbChallenges.some((c) => c.name === "McpPub" && c.description.includes("MCP_DESC")), true, `got: ${JSON.stringify(ccbChallenges)}`);
+
+      // 3. backup-ccb-all fetches missing description via getChallengeDetail and deduplicates on repeated state polls
+      const syncAll = await callRoute("POST", "/muteki-hive/backup-ccb-all", {}, csrfHeaders);
+      assert.equal(syncAll.status, 200);
+      assert.equal(syncAll.json.ok, true);
+      assert.equal(syncAll.json.synced, 1);
+      const flowise = ccbChallenges.find((c) => c.name === "FlowiseAI");
+      assert.ok(flowise);
+      assert.equal(flowise.description.includes("FULL_DESC_FROM_DETAIL"), true);
+
+      // Repeating state check should NOT trigger duplicate POST for unchanged FlowiseAI
+      const beforeCount = ccbPostCount;
+      const stateRes = await callRoute("GET", "/muteki-hive/state");
+      assert.equal(stateRes.json.version, "2.7.0");
+      assert.equal(stateRes.json.config.autoEnableAgentTeam, true);
+      assert.equal(stateRes.json.ccbSync.status, "ok");
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(ccbPostCount, beforeCount);
+
+      // 4. Errors are recorded in state.ccbSync.lastError
+      ccbShouldFail = true;
+      const failRes = await callRoute("POST", "/muteki-hive/backup-ccb-all", {}, csrfHeaders);
+      assert.equal(failRes.json.ok, false);
+      assert.equal(failRes.json.failed, 1);
+      const stateAfterFail = await callRoute("GET", "/muteki-hive/state");
+      assert.equal(stateAfterFail.json.ccbSync.status, "error");
+      assert.equal(stateAfterFail.json.ccbSync.lastError.includes("ccb_down"), true);
+    } finally {
+      while (disposers.length > 0) disposers.pop()();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

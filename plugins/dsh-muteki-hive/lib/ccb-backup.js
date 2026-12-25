@@ -150,7 +150,12 @@ export function createCcbBackupClient(getConfig, opts = {}) {
 
     const listRes = await authedRequest(cfg, "GET", "/api/challenges");
     const existingList = Array.isArray(listRes?.challenges) ? listRes.challenges : [];
-    const existing = existingList.find((item) => String(item?.name || "").trim() === name);
+    const keyMarker = challenge?.challenge_key ? `Hive Key：${challenge.challenge_key}` : "";
+    const existing = existingList.find((item) => {
+      if (String(item?.name || "").trim() === name) return true;
+      if (keyMarker && String(item?.description || "").includes(keyMarker)) return true;
+      return false;
+    });
 
     let ccbChallengeId;
     let created = false;

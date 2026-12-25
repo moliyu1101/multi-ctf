@@ -43,6 +43,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   notifyOnCandidateFlag: true,
   autoUploadTranscript: true,
   autoSaveLocalBundleOnSolved: true,
+  autoEnableAgentTeam: true,
   timeoutMs: 30000,
   backup: DEFAULT_BACKUP_CONFIG,
   autopilot: DEFAULT_AUTOPILOT_CONFIG,
@@ -295,6 +296,13 @@ export function loadConfig(opts = {}) {
         ? overrides.autoSaveLocalBundleOnSolved
         : DEFAULT_CONFIG.autoSaveLocalBundleOnSolved;
 
+  const autoEnableAgentTeam =
+    typeof fileData.autoEnableAgentTeam === "boolean"
+      ? fileData.autoEnableAgentTeam
+      : typeof overrides.autoEnableAgentTeam === "boolean"
+        ? overrides.autoEnableAgentTeam
+        : DEFAULT_CONFIG.autoEnableAgentTeam;
+
   const agentLabel = String(
     fileData.agentLabel ?? overrides.agentLabel ?? env.HIVE_AGENT_LABEL ?? "",
   ).trim().slice(0, 64);
@@ -343,6 +351,7 @@ export function loadConfig(opts = {}) {
     notifyOnCandidateFlag,
     autoUploadTranscript,
     autoSaveLocalBundleOnSolved,
+    autoEnableAgentTeam,
     timeoutMs,
     backup,
     autopilot,
@@ -386,6 +395,10 @@ export function saveConfig(patch = {}, opts = {}) {
       typeof existing.autoSaveLocalBundleOnSolved === "boolean"
         ? existing.autoSaveLocalBundleOnSolved
         : DEFAULT_CONFIG.autoSaveLocalBundleOnSolved,
+    autoEnableAgentTeam:
+      typeof existing.autoEnableAgentTeam === "boolean"
+        ? existing.autoEnableAgentTeam
+        : DEFAULT_CONFIG.autoEnableAgentTeam,
     timeoutMs: clampTimeoutMs(existing.timeoutMs ?? DEFAULT_CONFIG.timeoutMs),
     backup: {
       enabled:
@@ -434,6 +447,9 @@ export function saveConfig(patch = {}, opts = {}) {
   }
   if (typeof patch.autoSaveLocalBundleOnSolved === "boolean") {
     next.autoSaveLocalBundleOnSolved = patch.autoSaveLocalBundleOnSolved;
+  }
+  if (typeof patch.autoEnableAgentTeam === "boolean") {
+    next.autoEnableAgentTeam = patch.autoEnableAgentTeam;
   }
   if (patch.timeoutMs !== undefined) {
     next.timeoutMs = clampTimeoutMs(patch.timeoutMs);
@@ -489,6 +505,7 @@ export function sanitizeConfig(cfg) {
     notifyOnCandidateFlag: safe.notifyOnCandidateFlag !== false,
     autoUploadTranscript: safe.autoUploadTranscript !== false,
     autoSaveLocalBundleOnSolved: safe.autoSaveLocalBundleOnSolved !== false,
+    autoEnableAgentTeam: safe.autoEnableAgentTeam !== false,
     timeoutMs: clampTimeoutMs(safe.timeoutMs),
     backup: {
       enabled: Boolean(safe.backup?.enabled),

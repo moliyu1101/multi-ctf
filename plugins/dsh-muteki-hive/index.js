@@ -16,6 +16,29 @@ import {
 export const name = "dsh-muteki-hive";
 export const inject = ["tools"];
 
+function extractChallengesList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && Array.isArray(payload.challenges)) return payload.challenges;
+  if (payload && Array.isArray(payload.items)) return payload.items;
+  return [];
+}
+
+function challengeCcbSignature(ch) {
+  const attCount = Number(ch?.binary_attachments ?? ch?.attachments ?? 0);
+  return JSON.stringify([
+    String(ch?.name || ""),
+    String(ch?.category || ""),
+    String(ch?.target || ""),
+    String(ch?.flag_format || ""),
+    Number.isFinite(attCount) ? attCount : 0,
+  ]);
+}
+
+function backupFingerprintOf(cfg) {
+  const b = cfg?.backup || {};
+  return `${Boolean(b.enabled)}|${Boolean(b.autoSync)}|${String(b.url || "")}|${String(b.username || "")}`;
+}
+
 export function apply(ctx, config = {}) {
   const configOpts = {
     ...(config && typeof config === "object" ? config : {}),
@@ -38,12 +61,226 @@ export function apply(ctx, config = {}) {
 
   let realtime = null;
   let autopilot = null;
+  let ccbBackup = null;
+  let starter = null;
+  let disposed = false;
   const syncStatusMap = new Map();
   const syncLocks = new Map();
+  const ccbSyncedSignatures = new Map();
+  const ccbFailedAt = new Map();
+  let lastBackupFp = "";
+  let ccbReconcilePromise = null;
+  let ccbTimer = null;
+  let ccbBootTimer = null;
+  let ccbDebounceTimer = null;
+  const ccbSyncState = {
+    status: "idle",
+    lastSyncAt: 0,
+    syncedCount: 0,
+    failedCount: 0,
+    lastError: null,
+    lastSyncedName: "",
+  };
+  const ccbReconcileIntervalMs =
+    typeof configOpts.ccbReconcileIntervalMs === "number" ? configOpts.ccbReconcileIntervalMs : 30000;
+  const ccbBootDelayMs =
+    typeof configOpts.ccbBootDelayMs === "number" ? configOpts.ccbBootDelayMs : 4000;
+  const ccbFailureCooldownMs =
+    typeof configOpts.ccbFailureCooldownMs === "number" ? configOpts.ccbFailureCooldownMs : 30000;
   const syncRetryDelayMs =
     typeof configOpts.syncRetryDelayMs === "number" ? configOpts.syncRetryDelayMs : 2000;
   const flagSubmitSyncDelayMs =
     typeof configOpts.flagSubmitSyncDelayMs === "number" ? configOpts.flagSubmitSyncDelayMs : 1500;
+
+  function ensureCcbFingerprint(cfg) {
+    const fp = backupFingerprintOf(cfg);
+    if (fp !== lastBackupFp) {
+      ccbSyncedSignatures.clear();
+      ccbFailedAt.clear();
+      lastBackupFp = fp;
+    }
+  }
+
+  function recordCcbSyncResult(res) {
+    if (!res || res.skipped) return;
+    const key = String(res.challengeKey || res.challenge?.challenge_key || "").trim();
+    if (res.ok) {
+      ccbSyncState.status = "ok";
+      ccbSyncState.lastSyncAt = Date.now();
+      ccbSyncState.syncedCount += 1;
+      ccbSyncState.lastError = null;
+      ccbSyncState.lastSyncedName = String(res.name || res.challenge?.name || key);
+      if (key) {
+        ccbFailedAt.delete(key);
+        if (res.challenge && res.challenge.name !== undefined) {
+          ccbSyncedSignatures.set(key, challengeCcbSignature(res.challenge));
+        }
+      }
+    } else {
+      ccbSyncState.status = "error";
+      ccbSyncState.lastSyncAt = Date.now();
+      ccbSyncState.failedCount += 1;
+      ccbSyncState.lastError = String(res.error || "CCB 同步失败");
+      if (key) ccbFailedAt.set(key, Date.now());
+    }
+  }
+
+  function getCcbSyncStatus() {
+    return { ...ccbSyncState, trackedCount: ccbSyncedSignatures.size };
+  }
+
+  function syncAllChallengesToCcb({ force = false, challenges: supplied = null } = {}) {
+    if (ccbReconcilePromise) return ccbReconcilePromise;
+    const cfg = getConfig();
+    ensureCcbFingerprint(cfg);
+    if (!cfg.enabled || !cfg.url || !cfg.token || !ccbBackup || !starter) {
+      return Promise.resolve({
+        ok: false,
+        skipped: true,
+        reason: "hive_unconfigured",
+        total: 0,
+        synced: 0,
+        skippedCount: 0,
+        failed: 0,
+        errors: [],
+        state: getCcbSyncStatus(),
+      });
+    }
+    if (!force && !ccbBackup.isEnabledAndReady()) {
+      return Promise.resolve({
+        ok: true,
+        skipped: true,
+        reason: "backup_disabled",
+        total: 0,
+        synced: 0,
+        skippedCount: 0,
+        failed: 0,
+        errors: [],
+        state: getCcbSyncStatus(),
+      });
+    }
+
+    ccbReconcilePromise = (async () => {
+      const list = Array.isArray(supplied)
+        ? supplied
+        : extractChallengesList(await client.listChallenges("all", 10000));
+      let synced = 0;
+      let skipped = 0;
+      let failed = 0;
+      const errors = [];
+      const now = Date.now();
+      for (const ch of list) {
+        if (disposed) break;
+        const key = String(ch?.challenge_key || "").trim();
+        if (!key) {
+          skipped += 1;
+          continue;
+        }
+        const sig = challengeCcbSignature(ch);
+        if (!force && ccbSyncedSignatures.get(key) === sig) {
+          skipped += 1;
+          continue;
+        }
+        const lastFail = ccbFailedAt.get(key) || 0;
+        if (!force && lastFail && now - lastFail < ccbFailureCooldownMs) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          await starter.backupChallengeToCcb({ challenge: ch, challengeKey: key, force });
+          ccbSyncedSignatures.set(key, sig);
+          ccbFailedAt.delete(key);
+          synced += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          failed += 1;
+          errors.push({ challengeKey: key, name: ch?.name || key, error: msg });
+        }
+      }
+      if (synced > 0 && failed === 0) {
+        ccbSyncState.status = "ok";
+        ccbSyncState.lastError = null;
+      } else if (failed > 0) {
+        ccbSyncState.status = "error";
+        ccbSyncState.lastError = errors[0]?.error || "CCB 同步失败";
+      }
+      return {
+        ok: failed === 0,
+        total: list.length,
+        synced,
+        skipped,
+        failed,
+        errors,
+        state: getCcbSyncStatus(),
+      };
+    })().finally(() => {
+      ccbReconcilePromise = null;
+    });
+    return ccbReconcilePromise;
+  }
+
+  function notifyChallengesObserved(challenges) {
+    if (disposed || !ccbBackup || !ccbBackup.isEnabledAndReady()) return;
+    if (!Array.isArray(challenges) || challenges.length === 0) return;
+    const cfg = getConfig();
+    ensureCcbFingerprint(cfg);
+    const now = Date.now();
+    const hasNew = challenges.some((ch) => {
+      const key = String(ch?.challenge_key || "").trim();
+      if (!key) return false;
+      const sig = challengeCcbSignature(ch);
+      if (ccbSyncedSignatures.get(key) === sig) return false;
+      const lastFail = ccbFailedAt.get(key) || 0;
+      return !lastFail || now - lastFail >= ccbFailureCooldownMs;
+    });
+    if (!hasNew || ccbReconcilePromise || ccbDebounceTimer) return;
+    ccbDebounceTimer = setTimeout(() => {
+      ccbDebounceTimer = null;
+      syncAllChallengesToCcb({ force: false, challenges }).catch(() => null);
+    }, 300);
+    if (ccbDebounceTimer && typeof ccbDebounceTimer.unref === "function") ccbDebounceTimer.unref();
+  }
+
+  function clearCcbTimers() {
+    if (ccbTimer) {
+      clearInterval(ccbTimer);
+      ccbTimer = null;
+    }
+    if (ccbBootTimer) {
+      clearTimeout(ccbBootTimer);
+      ccbBootTimer = null;
+    }
+    if (ccbDebounceTimer) {
+      clearTimeout(ccbDebounceTimer);
+      ccbDebounceTimer = null;
+    }
+  }
+
+  function startCcbReconciler() {
+    clearCcbTimers();
+    if (disposed || ccbReconcileIntervalMs <= 0) return;
+    if (!ccbBackup || !ccbBackup.isEnabledAndReady()) return;
+    const runTick = () => {
+      if (disposed || !ccbBackup || !ccbBackup.isEnabledAndReady()) return;
+      syncAllChallengesToCcb({ force: false }).catch(() => null);
+    };
+    if (ccbBootDelayMs <= 0) {
+      runTick();
+    } else {
+      ccbBootTimer = setTimeout(() => {
+        ccbBootTimer = null;
+        runTick();
+      }, ccbBootDelayMs);
+      if (ccbBootTimer && typeof ccbBootTimer.unref === "function") ccbBootTimer.unref();
+    }
+    ccbTimer = setInterval(runTick, ccbReconcileIntervalMs);
+    if (ccbTimer && typeof ccbTimer.unref === "function") ccbTimer.unref();
+  }
+
+  function onBackupConfigSaved(saved) {
+    ensureCcbFingerprint(saved);
+    startCcbReconciler();
+  }
 
   function getSyncStatus(sessionKey) {
     if (!sessionKey) return null;
@@ -166,8 +403,24 @@ export function apply(ctx, config = {}) {
         }
       }
     },
-    onToolResult({ toolName, result, sessionKey, binding }) {
+    onToolResult({ toolName, args, result, sessionKey, binding }) {
       const cfg = getConfig();
+      if (toolName === "hive_publish_challenge" && result && result.ok !== false && ccbBackup?.isEnabledAndReady()) {
+        const chObj = result.challenge && typeof result.challenge === "object" ? result.challenge : result;
+        const chKey = String(chObj?.challenge_key || result?.challenge_key || "").trim();
+        starter
+          ?.backupChallengeToCcb({
+            challenge: { ...(args && typeof args === "object" ? args : {}), ...chObj },
+            challengeKey: chKey,
+          })
+          .catch(() => null);
+      } else if (toolName === "hive_upload_attachment" && result && result.ok !== false && ccbBackup?.isEnabledAndReady()) {
+        const chKey = String(args?.challenge_key || binding?.challengeKey || "").trim();
+        if (chKey) {
+          ccbSyncedSignatures.delete(chKey);
+          starter?.backupChallengeToCcb({ challengeKey: chKey }).catch(() => null);
+        }
+      }
       if (cfg.autoUploadTranscript === false || !binding?.challengeKey) return;
       if (toolName === "hive_submit_flag" && result && result.ok !== false) {
         const trigger = () => syncSessionLogs(sessionKey, binding, "flag_submitted").catch(() => null);
@@ -182,14 +435,16 @@ export function apply(ctx, config = {}) {
     },
   });
 
-  const ccbBackup = createCcbBackupClient(getConfig, {
+  ccbBackup = createCcbBackupClient(getConfig, {
     fetchImpl: configOpts.ccbFetchImpl ?? configOpts.fetchImpl,
   });
 
-  const starter = createChallengeStarter({
+  starter = createChallengeStarter({
     ctx,
     client,
     ccbBackup,
+    getConfig,
+    onCcbSyncResult: recordCcbSyncResult,
     configOpts: {
       ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
       ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),
@@ -232,6 +487,8 @@ export function apply(ctx, config = {}) {
   // 1. Register all 22 native hive_* tools
   const toolDisposers = registerHiveTools(ctx, client, getConfig);
   ctx.effect(() => () => {
+    disposed = true;
+    clearCcbTimers();
     if (autopilot) autopilot.dispose();
     if (realtime) realtime.disposeAll();
     client.resetSessions();
@@ -246,6 +503,7 @@ export function apply(ctx, config = {}) {
   }, "dsh-muteki-hive: tools");
 
   autopilot.start();
+  startCcbReconciler();
 
   // 2. Lazily bind systemPrompt so collaboration rules auto-inject when connected
   let promptRegistered = false;
@@ -296,6 +554,11 @@ export function apply(ctx, config = {}) {
       ccbBackup,
       getSyncStatus,
       syncSessionLogs,
+      syncAllChallengesToCcb,
+      getCcbSyncStatus,
+      notifyChallengesObserved,
+      onCcbSyncResult: recordCcbSyncResult,
+      onBackupConfigSaved,
       configOpts: {
         ...(loadOpts.dshHome ? { dshHome: loadOpts.dshHome } : {}),
         ...(loadOpts.configPath ? { configPath: loadOpts.configPath } : {}),
